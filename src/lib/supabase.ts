@@ -4,6 +4,24 @@ import { RecordItem, AuditLog, User, Register, RegisterField } from '../types';
 // Read Supabase credentials from Vite environment variables or process.env
 const env = (import.meta as any).env || {};
 
+// Shipyard injects env vars at RUN time (no --build-arg support), so the build
+// cannot bake VITE_SUPABASE_* in. docker-entrypoint.sh writes window.__APP_ENV__
+// at boot; prefer it, then fall back to build-time values.
+const runtimeEnv = (): Record<string, string> => {
+  if (typeof window !== 'undefined') {
+    const w = window as any;
+    if (w.__APP_ENV__ && typeof w.__APP_ENV__ === 'object') return w.__APP_ENV__;
+  }
+  return {};
+};
+
+const readEnv = (key: string): string => {
+  const rt = runtimeEnv()[key];
+  if (typeof rt === 'string' && rt.trim()) return rt.trim();
+  const build = (env as any)[key] || (typeof process !== 'undefined' ? process.env?.[key] : '');
+  return typeof build === 'string' ? build : '';
+};
+
 const cleanUrl = (raw: string): string => {
   if (!raw) return '';
   let url = raw.trim();
@@ -13,10 +31,7 @@ const cleanUrl = (raw: string): string => {
 };
 
 export const getSupabaseUrl = (): string => {
-  const envUrl =
-    (env.VITE_SUPABASE_URL as string) ||
-    (typeof process !== 'undefined' && process.env?.VITE_SUPABASE_URL) ||
-    '';
+  const envUrl = readEnv('VITE_SUPABASE_URL');
   if (envUrl && envUrl.trim() && !envUrl.includes('YOUR_')) return cleanUrl(envUrl);
 
   if (typeof localStorage !== 'undefined') {
@@ -27,10 +42,7 @@ export const getSupabaseUrl = (): string => {
 };
 
 export const getSupabaseAnonKey = (): string => {
-  const envKey =
-    (env.VITE_SUPABASE_ANON_KEY as string) ||
-    (typeof process !== 'undefined' && process.env?.VITE_SUPABASE_ANON_KEY) ||
-    '';
+  const envKey = readEnv('VITE_SUPABASE_ANON_KEY');
   if (envKey && envKey.trim() && !envKey.includes('YOUR_')) return envKey.trim();
 
   if (typeof localStorage !== 'undefined') {
