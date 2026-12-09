@@ -238,7 +238,7 @@ export const ImportExportModal: React.FC = () => {
       if (rawText.trim().startsWith('[') || rawText.trim().startsWith('{')) {
         const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.records || parsed.fields || parsed.registers)) {
-          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data register dan konfigurasi kolom langsung ke Supabase?')) {
+          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data register dan konfigurasi kolom langsung ke pusat data?')) {
             const res = await store.restoreBackup({
               registers: parsed.registers,
               fields: parsed.fields,
@@ -920,12 +920,12 @@ export const ImportExportModal: React.FC = () => {
           <div>
             <div className="flex items-center gap-2 font-mono font-bold text-xs text-blue-300 uppercase tracking-wider">
               <Sparkles className="h-4 w-4 text-amber-400" />
-              <span>SIMPAN SELURUH DATA KE DATABASE SUPABASE</span>
+              <span>MUAT ULANG DATA DARI PUSAT DATA</span>
             </div>
             <p className="text-xs text-slate-300 font-medium mt-1 leading-relaxed">
               Kirim ulang seluruh katalog register, kolom, data entri, dan akun dari cache browser
-              ini ke tabel Supabase. Berguna setelah impor massal atau saat menyiapkan database
-              baru — data tidak lagi ditanam di kode sumber.
+              ini langsung dari pusat data. Seluruh perubahan sudah otomatis tersimpan di
+              database; tombol ini hanya menyegarkan tampilan.
             </p>
           </div>
 
@@ -935,7 +935,7 @@ export const ImportExportModal: React.FC = () => {
             className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 px-5 py-2.5 text-xs font-black transition shadow-lg disabled:opacity-50 font-mono cursor-pointer"
           >
             <RefreshCw className={`h-4 w-4 ${savePresetLoading ? 'animate-spin' : ''}`} />
-            <span>{savePresetLoading ? 'Mengirim...' : 'Kirim ke Supabase'}</span>
+            <span>{savePresetLoading ? 'Memuat...' : 'Muat Ulang Data'}</span>
           </button>
         </div>
 

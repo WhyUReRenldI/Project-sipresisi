@@ -10,7 +10,6 @@ import {
   XCircle,
   Code2,
   Server,
-  UploadCloud,
   ShieldCheck,
   ListChecks,
 } from 'lucide-react';
@@ -45,7 +44,7 @@ export const DatabaseView: React.FC = () => {
   const [tab, setTab] = useState<SqlTab>('all');
   const [copied, setCopied] = useState<SqlTab | null>(null);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [busy, setBusy] = useState<'sync' | 'push' | null>(null);
+  const [busy, setBusy] = useState<'sync' | null>(null);
   const [, forceTick] = useState(0);
 
   const configured = isSupabaseConfigured();
@@ -106,18 +105,6 @@ export const DatabaseView: React.FC = () => {
       setMessage({ type: 'ok', text: 'Data ditarik ulang dari Supabase.' });
     } catch (e: any) {
       setMessage({ type: 'err', text: e?.message || 'Gagal sinkronisasi.' });
-    } finally {
-      setBusy(null);
-    }
-  };
-
-  const handlePush = async () => {
-    setBusy('push');
-    setMessage(null);
-    try {
-      const res = await store.pushAllToSupabase();
-      setMessage({ type: res.success ? 'ok' : 'err', text: res.message });
-      await refreshHealth();
     } finally {
       setBusy(null);
     }
@@ -240,26 +227,24 @@ export const DatabaseView: React.FC = () => {
               <span>{sync.lastSyncAt ? new Date(sync.lastSyncAt).toLocaleTimeString('id-ID') : '—'}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-gray-500">Antrean</span>
-              <span className={sync.pending > 0 ? 'text-amber-700 font-bold' : 'text-emerald-700 font-bold'}>
-                {sync.pending} item
-              </span>
+              <span className="text-gray-500">Sumber data</span>
+              <span className="text-emerald-700 font-bold">Database pusat</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-gray-500">Mode</span>
-              <span>{configured ? 'Supabase (utama)' : 'Lokal'}</span>
+              <span className="text-gray-500">Penyimpanan lokal</span>
+              <span className="text-gray-500">Tidak digunakan</span>
             </div>
           </div>
           {sync.lastError && (
             <p className="text-[11px] text-red-600 font-mono leading-snug">{sync.lastError}</p>
           )}
           <button
-            onClick={() => void handlePush()}
-            disabled={busy !== null || !configured || !allReady}
-            className="w-full py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+            onClick={() => void handleSync()}
+            disabled={busy !== null || !configured}
+            className="w-full py-2 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-bold disabled:opacity-50 flex items-center justify-center gap-2"
           >
-            <UploadCloud className="h-4 w-4" />
-            {busy === 'push' ? 'Mengirim...' : 'Kirim Data Lokal ke Supabase'}
+            <RefreshCw className={`h-4 w-4 ${busy === 'sync' ? 'animate-spin' : ''}`} />
+            {busy === 'sync' ? 'Memuat...' : 'Muat Ulang dari Database'}
           </button>
         </div>
       </div>

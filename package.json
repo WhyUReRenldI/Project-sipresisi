@@ -10,7 +10,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "db:sql": "tsx scripts/generate-supabase-sql.ts",
-    "verify:sync": "tsx scripts/verify-sync.ts"
+    "verify:sync": "tsx scripts/verify-sync.ts",
+    "verify:cross": "tsx scripts/verify-cross-client.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

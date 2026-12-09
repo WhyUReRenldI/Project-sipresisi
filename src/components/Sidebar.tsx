@@ -15,7 +15,6 @@ import {
   Database as DatabaseIcon,
 } from 'lucide-react';
 import { store, subscribeStore } from '../services/store';
-import { getSupabaseProjectRef, isSupabaseConfigured } from '../lib/supabase';
 import { t } from '../utils/i18n';
 
 interface SidebarProps {
@@ -326,18 +325,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Footer System Status Info */}
       <div className="p-4 bg-[#0d0d0d] text-[10px] font-mono text-gray-400 border-t border-[#2d2d2d] space-y-1">
         <div className="flex items-center justify-between">
-          <span>DATABASE:</span>
-          <span className={isSupabaseConfigured() ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
-            {isSupabaseConfigured() ? 'SUPABASE' : 'BELUM DIATUR'}
+          <span>STATUS SISTEM:</span>
+          <span className={store.getSyncState().online ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+            {store.getSyncState().online ? 'AKTIF' : 'MENUNGGU KONEKSI'}
           </span>
         </div>
         <div className="flex items-center justify-between text-gray-500">
-          <span>PROJECT:</span>
-          <span className="text-gray-300 truncate max-w-[130px]">{getSupabaseProjectRef() || '—'}</span>
-        </div>
-        <div className="flex items-center justify-between text-gray-500">
-          <span>ANTREAN SYNC:</span>
-          <span className="text-gray-300">{store.getSyncState().pending} item</span>
+          <span>VERSI APLIKASI:</span>
+          <span className="text-gray-300">2.5.1</span>
         </div>
       </div>
     </aside>

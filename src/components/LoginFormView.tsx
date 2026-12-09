@@ -1,21 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Shield,
+  ShieldCheck,
   KeyRound,
-  AlertCircle,
   Eye,
   EyeOff,
   User,
   Lock,
   ArrowRight,
   ShieldAlert,
-  ShieldCheck,
-  Database,
-  Server,
-  Fingerprint,
+  BookOpen,
+  Users,
+  LifeBuoy,
 } from 'lucide-react';
 import { store } from '../services/store';
-import { isSupabaseConfigured, getSupabaseProjectRef } from '../lib/supabase';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 interface LoginFormViewProps {
   onLoginSuccess: () => void;
@@ -26,22 +24,19 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [needsMigration, setNeedsMigration] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
 
   const configured = isSupabaseConfigured();
-  const projectRef = getSupabaseProjectRef();
-  const [dbOnline, setDbOnline] = useState(() => store.getSyncState().online);
+  const [systemReady, setSystemReady] = useState(() => store.getSyncState().online);
 
   useEffect(() => {
-    const timer = setInterval(() => setDbOnline(store.getSyncState().online), 4000);
+    const timer = setInterval(() => setSystemReady(store.getSyncState().online), 4000);
     return () => clearInterval(timer);
   }, []);
 
   const handleManualLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
-    setNeedsMigration(false);
     setIsLoading(true);
 
     try {
@@ -52,9 +47,8 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
         return;
       }
       setErrorMsg(res.message);
-      setNeedsMigration(Boolean(res.needsMigration));
-    } catch (err: any) {
-      setErrorMsg(err?.message || 'Login gagal. Coba lagi.');
+    } catch {
+      setErrorMsg('Login gagal. Silakan coba lagi atau hubungi administrator unit.');
     } finally {
       setIsLoading(false);
       setPassword('');
@@ -97,8 +91,10 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
         </div>
 
         <div className="hidden sm:flex items-center gap-2 bg-slate-800/60 px-3 py-1.5 rounded-full border border-slate-700/60 text-xs font-mono text-slate-300">
-          <Database className={`h-4 w-4 ${dbOnline ? 'text-emerald-400' : 'text-amber-400'}`} />
-          <span>{dbOnline ? 'Database terhubung' : 'Menunggu database'}</span>
+          <span
+            className={`h-2 w-2 rounded-full ${systemReady ? 'bg-emerald-400' : 'bg-amber-400'}`}
+          />
+          <span>{systemReady ? 'Sistem siap' : 'Sistem tidak tersedia'}</span>
         </div>
       </div>
 
@@ -114,35 +110,26 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-500/10 text-blue-400 border border-blue-500/20 text-xs font-mono font-bold">
                   <Lock className="h-3.5 w-3.5" /> LOGIN PETUGAS
                 </span>
-                <span className="text-[11px] font-mono text-slate-400">Ver. 2.5.0</span>
+                <span className="text-[11px] font-mono text-slate-400">Ver. 2.5.1</span>
               </div>
 
               <h2 className="text-2xl font-bold text-white tracking-tight mb-2">
                 Masuk ke Portal Reskrim
               </h2>
-              <p className="text-xs text-slate-400 leading-relaxed mb-6 font-mono">
-                Kredensial diverifikasi langsung oleh server database. Password tidak disimpan di
-                browser.
+              <p className="text-xs text-slate-400 leading-relaxed mb-6">
+                Gunakan username dan kata sandi yang diberikan administrator unit Anda.
               </p>
 
               {errorMsg && (
-                <div className="mb-5 p-3.5 rounded-xl bg-red-950/80 border border-red-500/40 text-red-300 text-xs flex items-start gap-2.5 font-mono">
+                <div className="mb-5 p-3.5 rounded-xl bg-red-950/80 border border-red-500/40 text-red-300 text-xs flex items-start gap-2.5">
                   <ShieldAlert className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <span className="block">{errorMsg}</span>
-                    {needsMigration && (
-                      <span className="block text-[11px] text-amber-300">
-                        Admin: jalankan <strong>supabase/sql/01_schema.sql</strong> lalu{' '}
-                        <strong>02_seed_catalog.sql</strong> di Supabase SQL Editor.
-                      </span>
-                    )}
-                  </div>
+                  <span className="block">{errorMsg}</span>
                 </div>
               )}
 
               <form onSubmit={handleManualLogin} className="space-y-4" autoComplete="off">
                 <div>
-                  <label className="block text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
                     Username
                   </label>
                   <div className="relative">
@@ -157,13 +144,13 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                       value={loginName}
                       onChange={(e) => setLoginName(e.target.value)}
                       placeholder="Username terdaftar"
-                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 font-mono transition"
+                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
                     Kata Sandi
                   </label>
                   <div className="relative">
@@ -177,7 +164,7 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Masukkan kata sandi..."
-                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 font-mono transition"
+                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                     />
                     <button
                       type="button"
@@ -193,7 +180,7 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                 <button
                   type="submit"
                   disabled={isLoading || !configured}
-                  className="w-full mt-2 py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-400 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all font-mono"
+                  className="w-full mt-2 py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-400 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all"
                 >
                   {isLoading ? (
                     <span>Memverifikasi Akses...</span>
@@ -206,108 +193,81 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                 </button>
 
                 {!configured && (
-                  <div className="p-3 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-200 text-[11px] font-mono flex items-start gap-2">
-                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                    <span>
-                      Database Supabase belum dikonfigurasi. Atur <strong>VITE_SUPABASE_URL</strong>{' '}
-                      dan <strong>VITE_SUPABASE_ANON_KEY</strong> pada environment server.
-                    </span>
-                  </div>
+                  <p className="text-[11px] text-amber-300 text-center">
+                    Sistem belum siap digunakan. Silakan hubungi administrator unit.
+                  </p>
                 )}
               </form>
             </div>
 
-            <div className="mt-8 pt-4 border-t border-slate-800 text-[11px] text-slate-500 font-mono text-center">
+            <div className="mt-8 pt-4 border-t border-slate-800 text-[11px] text-slate-500 text-center">
               Akses khusus personel terotorisasi Mabes / Polda / Polres Polri.
             </div>
           </div>
 
-          {/* Right Column: status sistem (tanpa daftar akun) */}
+          {/* Right Column: informasi portal untuk pengguna */}
           <div className="lg:col-span-7 flex flex-col justify-between space-y-4">
             <div className="bg-[#14171d] p-6 rounded-2xl border border-slate-800 shadow-xl space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2 font-mono uppercase">
-                    <Server className="h-4 w-4 text-blue-400" />
-                    <span>STATUS SISTEM & KEAMANAN AKSES</span>
-                  </h3>
-                  <p className="text-xs text-slate-400 font-mono mt-0.5">
-                    Seluruh data register tersimpan di database Supabase, bukan di perangkat.
-                  </p>
-                </div>
-                <span
-                  className={`self-start sm:self-auto text-[10px] font-mono px-2.5 py-1 rounded border font-bold ${
-                    dbOnline
-                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
-                      : 'bg-amber-500/10 text-amber-300 border-amber-500/30'
-                  }`}
-                >
-                  {dbOnline ? 'DATABASE ONLINE' : 'DATABASE OFFLINE'}
-                </span>
+              <div className="border-b border-slate-800 pb-3">
+                <h3 className="text-sm font-bold text-white flex items-center gap-2 uppercase tracking-wide">
+                  <BookOpen className="h-4 w-4 text-blue-400" />
+                  <span>INFORMASI PORTAL</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Panduan singkat sebelum mengelola berkas register perkara.
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
-                  <div className="flex items-center gap-2 text-emerald-400 font-mono text-[11px] font-bold uppercase">
+                  <div className="flex items-center gap-2 text-blue-400 text-[11px] font-bold uppercase">
+                    <Users className="h-4 w-4" />
+                    <span>Akun Petugas</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Satu akun untuk satu petugas. Jangan meminjamkan akun — semua aktivitas tercatat
+                    atas nama pemegang akun.
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-emerald-400 text-[11px] font-bold uppercase">
                     <ShieldCheck className="h-4 w-4" />
-                    <span>Verifikasi Server</span>
+                    <span>Keamanan Sesi</span>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Password dicocokkan sebagai hash bcrypt di PostgreSQL lewat RPC{' '}
-                    <code className="text-slate-300">app_login</code>. Browser tidak pernah menerima
-                    hash atau password.
+                    Sesi berakhir otomatis setelah 8 jam. Selalu keluar (Logout) sebelum
+                    meninggalkan komputer.
                   </p>
                 </div>
 
                 <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
-                  <div className="flex items-center gap-2 text-blue-400 font-mono text-[11px] font-bold uppercase">
-                    <Fingerprint className="h-4 w-4" />
-                    <span>Sesi Terbatas</span>
+                  <div className="flex items-center gap-2 text-amber-400 text-[11px] font-bold uppercase">
+                    <BookOpen className="h-4 w-4" />
+                    <span>Buku Register</span>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Sesi berlaku 8 jam dan hanya berisi identitas petugas — tanpa password, tanpa
-                    flag autentikasi yang bisa dipalsukan manual.
+                    B1–B19 untuk register utama, R20–R37 untuk register tambahan. Gunakan menu
+                    Register di sisi kiri.
                   </p>
                 </div>
 
                 <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
-                  <div className="flex items-center gap-2 text-amber-400 font-mono text-[11px] font-bold uppercase">
-                    <Database className="h-4 w-4" />
-                    <span>Sumber Data Tunggal</span>
+                  <div className="flex items-center gap-2 text-slate-300 text-[11px] font-bold uppercase">
+                    <LifeBuoy className="h-4 w-4" />
+                    <span>Bantuan</span>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Register, kolom, data entri, rekap, akun, dan audit log semuanya tersimpan di
-                    tabel Supabase. Tidak ada data contoh yang ditanam di kode aplikasi.
-                  </p>
-                </div>
-
-                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
-                  <div className="flex items-center gap-2 text-slate-300 font-mono text-[11px] font-bold uppercase">
-                    <Shield className="h-4 w-4" />
-                    <span>Jejak Audit</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    Setiap login, tambah, ubah, dan hapus dicatat dengan nama petugas, NRP, dan
-                    waktu kejadian pada tabel <code className="text-slate-300">audit_logs</code>.
+                    Lupa kata sandi, akun terkunci, atau data tidak muncul? Hubungi administrator
+                    unit Reskrim Anda.
                   </p>
                 </div>
               </div>
 
-              <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4 font-mono text-[11px] text-slate-400 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span>Proyek Supabase</span>
-                  <span className="text-slate-200">{projectRef || '—'}</span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span>Status sinkronisasi</span>
-                  <span className={dbOnline ? 'text-emerald-400' : 'text-amber-300'}>
-                    {dbOnline ? 'Tersambung' : 'Menunggu koneksi'}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span>Antrean perubahan lokal</span>
-                  <span className="text-slate-200">{store.getSyncState().pending} item</span>
-                </div>
+              <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4 text-[11px] text-slate-400 leading-relaxed">
+                <span className="text-slate-200 font-bold">Catatan:</span> seluruh data register
+                tersimpan terpusat dan hanya dapat diubah oleh petugas yang berwenang. Perubahan
+                langsung tersinkron ke seluruh perangkat.
               </div>
             </div>
           </div>

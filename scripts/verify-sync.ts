@@ -79,7 +79,7 @@ function check(name: string, ok: boolean, extra = '') {
 
 async function dbRecord(id: string): Promise<any | undefined> {
   const res = await fetch(
-    `${URL_}/rest/v1/records?select=id,register_id,values&id=eq.${encodeURIComponent(id)}`,
+    `${URL_}/rest/v1/records?select=id,register_id,values,deleted_at&id=eq.${encodeURIComponent(id)}`,
     { headers }
   );
   const rows = await res.json().catch(() => []);
@@ -88,7 +88,7 @@ async function dbRecord(id: string): Promise<any | undefined> {
 
 async function dbRecordCount(registerId: string): Promise<number> {
   const res = await fetch(
-    `${URL_}/rest/v1/records?select=id&register_id=eq.${encodeURIComponent(registerId)}`,
+    `${URL_}/rest/v1/records?select=id&deleted_at=is.null&register_id=eq.${encodeURIComponent(registerId)}`,
     { headers }
   );
   const rows = await res.json().catch(() => []);
@@ -130,6 +130,13 @@ async function main() {
   );
   check('Flag auth lama sudah dihapus', storage.getItem('app_data_is_auth_v4') === null);
   check('Sesi hanya menyimpan identitas', !storage.getItem('app_session_v2')!.includes('password'));
+  check(
+    'Tidak ada data register di localStorage',
+    storage.getItem('app_data_records_v3') === null &&
+      storage.getItem('app_data_registers_v1') === null &&
+      storage.getItem('app_data_fields_v3') === null &&
+      storage.getItem('app_data_users_v4') === null
+  );
 
   // ---------- CREATE ----------
   const marker = `ZZVERIFY-${Date.now()}`;
@@ -156,7 +163,7 @@ async function main() {
 
   await new Promise((r) => setTimeout(r, 2000));
   const remoteAfterDelete = await dbRecord(created.id);
-  check('Record terhapus di Supabase', !remoteAfterDelete);
+  check('Record ditandai terhapus di Supabase', Boolean(remoteAfterDelete?.deleted_at));
 
   // Simulasi render + poll berulang: tidak boleh muncul lagi.
   for (let i = 0; i < 5; i++) store.getAllRecords();

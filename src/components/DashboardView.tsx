@@ -50,15 +50,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="relative z-10 max-w-3xl space-y-3">
           <div className="inline-flex items-center gap-2 rounded bg-blue-500/20 px-2.5 py-1 text-[11px] font-bold text-blue-400 border border-blue-500/30 font-mono">
             <Sparkles className="h-3.5 w-3.5 text-blue-400" />
-            <span>SYSTEM ENGINE v2.5 • {registers.length} REGISTER TERSINKRON SUPABASE</span>
+            <span>{registers.length} REGISTER AKTIF • DATA TERPUSAT</span>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Technical Data Register & Dynamic Extraction System
+            Sistem Register Data & Rekapitulasi Perkara
           </h1>
           <p className="text-xs text-gray-300 leading-relaxed font-normal">
-            Kelola data register B1–B19 dan 18 register tambahan secara efisien dengan
-            fitur <strong className="text-blue-400 font-bold">Dynamic Field Engine</strong> dan{' '}
-            <strong className="text-blue-400 font-bold">Dynamic Rekapitulasi</strong> tanpa perlu re-deploy / compile ulang.
+            Kelola data register B1–B19 dan {rRegisters.length} register tambahan dalam satu tempat.
+            Kolom register dan susunan rekapitulasi dapat disesuaikan tanpa mengubah aplikasi.
           </p>
           <div className="pt-2 flex flex-wrap items-center gap-3">
             <button
@@ -105,7 +104,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               TOTAL RECORD DATA
             </div>
             <div className="text-xl font-bold text-[#1a1c1e] font-mono">{totalRecordsCount} Entries</div>
-            <div className="text-[10px] text-gray-500 font-medium">Tersimpan di Supabase</div>
+            <div className="text-[10px] text-gray-500 font-medium">Tersimpan aman & terpusat</div>
           </div>
         </div>
 

@@ -329,7 +329,7 @@ export const UserManagementView: React.FC = () => {
                     className="w-full bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 text-gray-900 focus:bg-white focus:border-blue-500 focus:outline-none font-mono"
                   />
                   <p className="mt-1 text-[10px] text-gray-500">
-                    Disimpan sebagai hash bcrypt di Supabase. Admin tidak dapat melihat password lama.
+                    Kata sandi tersimpan terenkripsi. Admin tidak dapat melihat password lama.
                   </p>
                 </div>
               </div>

@@ -1,10 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Database, ShieldCheck, Search, RefreshCw, UserCheck, ChevronDown, LogOut, Globe, Menu, X, RotateCcw, Save, Check } from 'lucide-react';
+import { ShieldCheck, Search, RefreshCw, UserCheck, ChevronDown, LogOut, Globe, Menu, X, RotateCcw, Save, Check } from 'lucide-react';
 import { store } from '../services/store';
 import { User } from '../types';
 import { getLanguage, setLanguage, t, Language } from '../utils/i18n';
-import { isSupabaseConfigured } from '../lib/supabase';
-import { SupabaseModal } from './SupabaseModal';
 
 interface NavbarProps {
   currentUser: User;
@@ -25,8 +23,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 }) => {
   const [lang, setLangState] = useState<Language>(getLanguage());
   const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
-  const isSupabaseActive = isSupabaseConfigured();
 
   useEffect(() => {
     const handleLangChange = () => setLangState(getLanguage());
@@ -127,22 +123,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             <span>{lang === 'id' ? 'ID' : 'EN'}</span>
           </button>
 
-          {/* Supabase Integration Button */}
-          <button
-            onClick={() => setSupabaseModalOpen(true)}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold transition shadow-2xs cursor-pointer border ${
-              isSupabaseActive
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
-                : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-            }`}
-            title="Koneksi & status database Supabase"
-          >
-            <Database className={`h-3.5 w-3.5 ${isSupabaseActive ? 'text-emerald-600' : 'text-slate-500'}`} />
-            <span className="hidden sm:inline">
-              Supabase: {isSupabaseActive ? 'TERHUBUNG' : 'BELUM'}
-            </span>
-          </button>
-
           {/* Active User Identity Info */}
           <div className="hidden sm:flex items-center gap-2 bg-gray-50 rounded-lg px-2.5 py-1.5 border border-gray-200">
             <ShieldCheck className={`h-4 w-4 ${currentUser.role === 'ADMIN' ? 'text-amber-600' : 'text-blue-600'}`} />
@@ -190,14 +170,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <RotateCcw className="h-6 w-6" />
               </div>
               <div>
-                <h3 className="text-base font-black text-slate-900">Reset Seluruh Database System</h3>
-                <p className="text-xs text-slate-500">Setel ulang data dan konfigurasi ke posisi awal</p>
+                <h3 className="text-base font-black text-slate-900">Muat Ulang Data Tampilan</h3>
+                <p className="text-xs text-slate-500">Bersihkan salinan sementara di perangkat ini</p>
               </div>
             </div>
             <p className="text-xs text-slate-700 leading-relaxed bg-red-50 p-3 rounded-xl border border-red-100 font-medium">
-              Tindakan ini hanya menghapus <strong>cache lokal di browser ini</strong> (register,
-              kolom, data, rekap, dan audit yang tersimpan sementara). Data di Supabase{' '}
-              <strong>tidak dihapus</strong>; aplikasi akan menariknya kembali setelah reload.
+              Tindakan ini hanya membersihkan salinan sementara di browser ini agar data terbaru
+              dimuat ulang dari pusat data. <strong>Data asli tidak dihapus</strong> dan akan muncul
+              kembali setelah halaman dimuat ulang.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -210,17 +190,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={confirmResetData}
                 className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl shadow-md transition"
               >
-                Ya, Reset Seluruh System
+                Ya, Muat Ulang
               </button>
             </div>
           </div>
         </div>
       )}
-      {/* Supabase Status & Setup Modal */}
-      <SupabaseModal
-        isOpen={supabaseModalOpen}
-        onClose={() => setSupabaseModalOpen(false)}
-      />
     </>
   );
 };

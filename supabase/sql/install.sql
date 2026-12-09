@@ -171,6 +171,46 @@ drop trigger if exists trg_rekap_configs_touch on public.rekap_configs;
 create trigger trg_rekap_configs_touch before update on public.rekap_configs
   for each row execute function public.app_touch_updated_at();
 
+-- 8b. Hapus harus "lengket" di semua perangkat ------------------------------
+-- Baris yang dihapus ditandai deleted_at (bukan dihapus fisik), sehingga
+-- perangkat lain melihat perubahannya. Trigger ini mencegah klien lama yang
+-- masih memegang salinan menimpa balik deleted_at menjadi NULL.
+create or replace function public.app_records_keep_deleted()
+returns trigger
+language plpgsql
+as $$
+begin
+  if tg_op = 'UPDATE' and old.deleted_at is not null and new.deleted_at is null then
+    new.deleted_at := old.deleted_at;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_records_keep_deleted on public.records;
+create trigger trg_records_keep_deleted before update on public.records
+  for each row execute function public.app_records_keep_deleted();
+
+-- 8c. Realtime multi-perangkat ----------------------------------------------
+-- Tanpa ini Supabase tidak mengirim event perubahan ke browser.
+alter table public.records replica identity full;
+
+do $$
+declare
+  t text;
+begin
+  foreach t in array array['records','registers','fields','users','audit_logs','rekap_configs']
+  loop
+    begin
+      execute format('alter publication supabase_realtime add table public.%I', t);
+    exception
+      when duplicate_object then null;  -- sudah terdaftar
+      when undefined_object then null;  -- publication tidak ada (non-Supabase)
+    end;
+  end loop;
+end;
+$$;
+
 -- 9. Bersihkan baris "mirror" lama ------------------------------------------
 -- Versi sebelumnya menyimpan salinan register/field ke dalam tabel records
 -- (register_id = '_sys_registers' / '_sys_fields'). Sekarang register dan

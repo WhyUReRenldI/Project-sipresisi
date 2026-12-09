@@ -283,8 +283,7 @@ export async function loginWithPassword(login: string, password: string): Promis
       return {
         ok: false,
         needsMigration: true,
-        error:
-          'Fungsi login aman (app_login) belum ada di database. Jalankan SQL dari menu Database & SQL.',
+        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
       };
     }
     return { ok: false, error: errorText(error) };
@@ -586,7 +585,9 @@ const recordToRow = (record: RecordItem) => ({
   created_by: record.createdBy ?? null,
   created_at: record.createdAt || new Date().toISOString(),
   updated_by: record.updatedBy ?? null,
-  updated_at: record.updatedAt || new Date().toISOString(),
+  // updated_at TIDAK dikirim: database memakai jam server (DEFAULT now() saat
+  // insert, trigger saat update). Ini menjaga polling "berubah sejak kapan"
+  // tetap benar walau jam perangkat pengguna tidak akurat.
   deleted_at: record.deletedAt || null,
   ref_register_code: record.refRegisterCode ?? null,
   ref_record_id: record.refRecordId ?? null,

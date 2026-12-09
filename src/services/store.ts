@@ -13,35 +13,43 @@ import { formatSequenceNumber } from '../utils/sequence';
 import * as db from '../lib/supabase';
 
 // ---------------------------------------------------------------------------
-// Penyimpanan
+// Arsitektur data
 //
-// Supabase adalah SUMBER KEBENARAN. localStorage hanya cache baca-cepat +
-// antrean tulis saat offline. Tidak ada lagi data entri yang di-seed dari
-// kode: katalog register/kolom direplikasi ke database sekali saat database
-// masih kosong, setelah itu database yang menentukan.
+// TIDAK ADA data yang disimpan di browser. Semua tabel (users, registers,
+// fields, records, audit_logs, rekap_configs) dibaca dan ditulis langsung ke
+// Supabase. Memori hanya menampung salinan untuk render; setiap perubahan
+// langsung dikirim ke database dan setiap perangkat menarik data yang sama.
+//
+// Yang tersisa di localStorage hanyalah identitas sesi login (tanpa password)
+// agar pengguna tidak perlu login ulang saat halaman dimuat kembali.
 // ---------------------------------------------------------------------------
-const STORAGE_KEYS = {
-  USERS: 'app_data_users_v4',
-  REGISTERS: 'app_data_registers_v1',
-  FIELDS: 'app_data_fields_v3',
-  RECORDS: 'app_data_records_v3',
-  REKAP_CONFIGS: 'app_data_rekap_configs_v1',
-  AUDIT_LOGS: 'app_data_audit_logs_v1',
-  SESSION: 'app_session_v2',
-  QUEUE: 'app_sync_queue_v1',
-  TOMB_RECORDS: 'app_tomb_records_v1',
-  TOMB_REGISTERS: 'app_tomb_registers_v1',
-  TOMB_FIELDS: 'app_tomb_fields_v1',
-  TOMB_REKAP: 'app_tomb_rekap_v1',
-  TOMB_USERS: 'app_tomb_users_v1',
-};
+const SESSION_KEY = 'app_session_v2';
 
-// Kunci lama: sesi login + password plaintext. Dihapus saat boot.
-const LEGACY_AUTH_KEYS = ['app_data_current_user_v4', 'app_data_is_auth_v4'];
-const LEGACY_TOMBSTONE_RECORDS = 'app_data_deleted_record_ids_v1';
+/** Kunci lama yang menyimpan data/antrean/tombstone di browser. Dihapus. */
+const LEGACY_DATA_KEYS = [
+  'app_data_users_v4',
+  'app_data_registers_v1',
+  'app_data_fields_v3',
+  'app_data_records_v3',
+  'app_data_rekap_configs_v1',
+  'app_data_audit_logs_v1',
+  'app_data_current_user_v4',
+  'app_data_is_auth_v4',
+  'app_data_sequences_v1',
+  'app_data_deleted_record_ids_v1',
+  'app_data_deleted_register_ids_v1',
+  'app_data_deleted_field_ids_v1',
+  'app_sync_queue_v1',
+  'app_tomb_records_v1',
+  'app_tomb_registers_v1',
+  'app_tomb_fields_v1',
+  'app_tomb_rekap_v1',
+  'app_tomb_users_v1',
+];
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 jam
-const POLL_INTERVAL_MS = 20_000;
+const POLL_INTERVAL_MS = 5_000;
+const FULL_REFRESH_MS = 60_000;
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -71,81 +79,30 @@ function notifyListeners(): void {
   else setTimeout(run, 0);
 }
 
-function readKey<T>(key: string, fallback: T): T {
+function readSessionRaw(): SessionInfo | null {
   try {
-    if (typeof localStorage === 'undefined') return fallback;
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as SessionInfo) : null;
   } catch {
-    return fallback;
+    return null;
   }
 }
 
-function writeKey<T>(key: string, value: T): void {
+function writeSessionRaw(session: SessionInfo | null): void {
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(key, JSON.stringify(value));
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SESSION_KEY);
   } catch (e) {
-    console.error(`Gagal menyimpan ${key}:`, e);
+    console.error('Gagal menyimpan sesi:', e);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Tombstone (hapus harus "lengket")
-// ---------------------------------------------------------------------------
-type Tombstones = Record<string, string>;
-
-function readTombstones(key: string): Tombstones {
-  const raw = readKey<Tombstones>(key, {});
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-}
-
-function isMarked(key: string, id: string): boolean {
-  return Object.prototype.hasOwnProperty.call(readTombstones(key), String(id));
-}
-
-function addMark(key: string, id: string): void {
-  const marks = readTombstones(key);
-  marks[String(id)] = new Date().toISOString();
-  writeKey(key, marks);
-}
-
-function clearMark(key: string, id: string): void {
-  const marks = readTombstones(key);
-  if (Object.prototype.hasOwnProperty.call(marks, String(id))) {
-    delete marks[String(id)];
-    writeKey(key, marks);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Antrean tulis (offline / gagal sementara)
-// ---------------------------------------------------------------------------
-type QueueEntity = 'record' | 'register' | 'field' | 'rekap' | 'user' | 'audit';
-type QueueOp = {
-  key: string;
-  entity: QueueEntity;
-  op: 'upsert' | 'delete';
-  id: string;
-  payload?: any;
-  attempts: number;
-  error?: string;
-  queuedAt: string;
-};
-
-type Queue = Record<string, QueueOp>;
-
-function readQueue(): Queue {
-  const raw = readKey<Queue>(STORAGE_KEYS.QUEUE, {});
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-}
-
-function writeQueue(q: Queue): void {
-  writeKey(STORAGE_KEYS.QUEUE, q);
-}
-
-// ---------------------------------------------------------------------------
-// Sesi login (tanpa password)
+// Tipe publik
 // ---------------------------------------------------------------------------
 export interface SessionInfo {
   userId: string;
@@ -173,6 +130,24 @@ export interface SyncState {
   lastError: string | null;
 }
 
+interface StoreState {
+  users: User[];
+  registers: Register[];
+  fields: RegisterField[];
+  records: RecordItem[];
+  rekap: RekapColumnConfig[];
+  audit: AuditLog[];
+}
+
+const emptyState = (): StoreState => ({
+  users: [],
+  registers: [],
+  fields: [],
+  records: [],
+  rekap: [],
+  audit: [],
+});
+
 const randomToken = (): string => {
   try {
     const buf = new Uint8Array(24);
@@ -189,14 +164,15 @@ const randomToken = (): string => {
 // Store
 // ---------------------------------------------------------------------------
 class DataStore {
+  private state: StoreState = emptyState();
   private initialized = false;
   private initPromise: Promise<void> | null = null;
-  private flushing = false;
   private pollTimer: any = null;
   private pollTick = 0;
   private refreshTimer: any = null;
   private realtimeOff: (() => void) | null = null;
   private cursor: string | null = null;
+  private lastFullRefreshAt = 0;
   private health: db.DatabaseHealth | null = null;
   private sync: SyncState = {
     configured: db.isSupabaseConfigured(),
@@ -209,51 +185,31 @@ class DataStore {
   };
 
   constructor() {
-    this.migrateLegacyStorage();
+    this.purgeLegacyStorage();
   }
 
-  /** Hapus sesi login lama yang menyimpan objek user + password. */
-  private migrateLegacyStorage(): void {
+  /** Buang seluruh data lama yang dulu disimpan di browser. */
+  private purgeLegacyStorage(): void {
     try {
       if (typeof localStorage === 'undefined') return;
-      LEGACY_AUTH_KEYS.forEach((k) => localStorage.removeItem(k));
-
-      const legacy = readKey<Tombstones>(LEGACY_TOMBSTONE_RECORDS, {});
-      if (legacy && typeof legacy === 'object' && Object.keys(legacy).length) {
-        const merged = { ...legacy, ...readTombstones(STORAGE_KEYS.TOMB_RECORDS) };
-        writeKey(STORAGE_KEYS.TOMB_RECORDS, merged);
-        localStorage.removeItem(LEGACY_TOMBSTONE_RECORDS);
-      }
-
-      // Cache user lama masih membawa password plaintext: bersihkan.
-      const cachedUsers = readKey<User[]>(STORAGE_KEYS.USERS, []);
-      if (Array.isArray(cachedUsers) && cachedUsers.some((u) => (u as any).password)) {
-        writeKey(
-          STORAGE_KEYS.USERS,
-          cachedUsers.map(({ password, ...rest }) => rest)
-        );
-      }
+      LEGACY_DATA_KEYS.forEach((k) => localStorage.removeItem(k));
     } catch (e) {
-      console.warn('Migrasi storage lama gagal:', e);
+      console.warn('Pembersihan storage lama gagal:', e);
     }
   }
 
   // -------------------------------------------------------------------------
-  // Auth
+  // Auth (sesi hanya identitas; password tidak pernah disimpan)
   // -------------------------------------------------------------------------
   getSession(): SessionInfo | null {
-    const s = readKey<SessionInfo | null>(STORAGE_KEYS.SESSION, null);
+    const s = readSessionRaw();
     if (!s || !s.userId || !s.expiresAt) return null;
     if (Date.now() > s.expiresAt) {
-      this.clearSession();
+      writeSessionRaw(null);
+      notifyListeners();
       return null;
     }
     return s;
-  }
-
-  private clearSession(): void {
-    writeKey(STORAGE_KEYS.SESSION, null);
-    notifyListeners();
   }
 
   isAuthenticated(): boolean {
@@ -263,8 +219,8 @@ class DataStore {
   getCurrentUser(): User | null {
     const session = this.getSession();
     if (!session) return null;
-    const cached = this.getUsers().find((u) => u.id === session.userId);
-    if (cached) return cached;
+    const inDb = this.state.users.find((u) => u.id === session.userId);
+    if (inDb) return inDb;
     return {
       id: session.userId,
       name: session.name,
@@ -276,7 +232,7 @@ class DataStore {
   setCurrentUser(user: User): void {
     const session = this.getSession();
     if (!session || session.userId !== user.id) return;
-    writeKey(STORAGE_KEYS.SESSION, {
+    writeSessionRaw({
       ...session,
       name: user.name,
       email: user.email,
@@ -293,13 +249,12 @@ class DataStore {
     if (!db.isSupabaseConfigured()) {
       return {
         success: false,
-        message: 'Database Supabase belum terhubung. Hubungi admin sistem.',
+        message: 'Sistem belum siap. Silakan hubungi administrator unit.',
       };
     }
 
     let result = await db.loginWithPassword(login, password);
     if (!result.ok && result.needsMigration) {
-      // Masa transisi: database belum menjalankan SQL baru (belum ada RPC).
       result = await this.legacyLogin(login, password);
     }
 
@@ -312,12 +267,6 @@ class DataStore {
     }
 
     const user = result.user;
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-    const idx = users.findIndex((u) => u.id === user.id);
-    if (idx === -1) users.push(user);
-    else users[idx] = { ...users[idx], ...user };
-    writeKey(STORAGE_KEYS.USERS, users);
-
     const session: SessionInfo = {
       userId: user.id,
       name: user.name,
@@ -326,7 +275,11 @@ class DataStore {
       token: randomToken(),
       expiresAt: Date.now() + SESSION_TTL_MS,
     };
-    writeKey(STORAGE_KEYS.SESSION, session);
+    writeSessionRaw(session);
+
+    const idx = this.state.users.findIndex((u) => u.id === user.id);
+    if (idx === -1) this.state.users = [...this.state.users, user];
+    else this.state.users[idx] = { ...this.state.users[idx], ...user };
 
     this.addAuditLog(
       'CREATE',
@@ -334,7 +287,6 @@ class DataStore {
       user.id,
       `User ${user.name} (${user.role}) berhasil masuk ke sistem.`
     );
-
     notifyListeners();
     return { success: true, message: 'Berhasil login.', user };
   }
@@ -342,7 +294,8 @@ class DataStore {
   /** Jalur transisi sebelum SQL keamanan dijalankan di Supabase. */
   private async legacyLogin(login: string, password: string): Promise<db.AuthResult> {
     const client = db.getSupabaseClient();
-    if (!client) return { ok: false, error: 'Database Supabase belum terhubung.' };
+    if (!client)
+      return { ok: false, error: 'Sistem belum siap. Silakan hubungi administrator unit.' };
     const { data, error } = await client
       .from('users')
       .select('id,name,email,role,nrp,department,password')
@@ -353,8 +306,7 @@ class DataStore {
       return {
         ok: false,
         needsMigration: true,
-        error:
-          'Database belum dimigrasi: kolom password lama sudah dihapus tetapi fungsi app_login belum ada. Jalankan SQL terbaru.',
+        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
       };
     }
     if (!data || data.password !== password) {
@@ -378,47 +330,42 @@ class DataStore {
     if (user) {
       this.addAuditLog('DELETE', 'AUTH', user.id, `User ${user.name} keluar dari sistem.`);
     }
-    this.clearSession();
+    writeSessionRaw(null);
+    notifyListeners();
   }
 
   // -------------------------------------------------------------------------
-  // Users (cache; password tidak pernah disimpan di klien)
+  // Users
   // -------------------------------------------------------------------------
   getUsers(): User[] {
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-    if (!Array.isArray(users)) return [];
-    return users
-      .filter((u) => !isMarked(STORAGE_KEYS.TOMB_USERS, u.id))
-      .map(({ password, ...rest }) => rest);
+    return this.state.users;
   }
 
   updateUser(userId: string, updatedFields: Partial<User>): boolean {
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-    const idx = users.findIndex((u) => u.id === userId);
+    const idx = this.state.users.findIndex((u) => u.id === userId);
     if (idx === -1) return false;
 
     const password = updatedFields.password;
     const { password: _ignored, ...safeFields } = updatedFields;
-    users[idx] = { ...users[idx], ...safeFields };
-    delete (users[idx] as any).password;
-    writeKey(STORAGE_KEYS.USERS, users);
+    const updated: User = { ...this.state.users[idx], ...safeFields };
+    delete (updated as any).password;
+    this.state.users = this.state.users.map((u, i) => (i === idx ? updated : u));
 
-    this.enqueue('user', 'upsert', users[idx].id, users[idx]);
+    void this.persistUser(updated);
     if (password) void this.setUserPassword(userId, password);
-
-    if (this.getSession()?.userId === userId) this.setCurrentUser(users[idx]);
+    if (this.getSession()?.userId === userId) this.setCurrentUser(updated);
 
     this.addAuditLog(
       'UPDATE',
       'USER_SETTING',
       userId,
-      `Admin mengubah data${password ? ' & password ' : ' '}akun user: ${users[idx].name} (${users[idx].email})`
+      `Admin mengubah data${password ? ' & password ' : ' '}akun user: ${updated.name} (${updated.email})`
     );
     notifyListeners();
     return true;
   }
 
-  /** Set password lewat RPC; password tidak pernah disimpan lokal. */
+  /** Set password lewat RPC; password tidak pernah disimpan di klien. */
   async setUserPassword(userId: string, password: string): Promise<boolean> {
     if (!db.isSupabaseConfigured()) return false;
     const ok = await db.setPasswordInSupabase(userId, password);
@@ -427,7 +374,6 @@ class DataStore {
   }
 
   addUser(newUser: Partial<User>): User {
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
     const created: User = {
       id: `usr_${Date.now()}`,
       name: newUser.name || 'User Baru',
@@ -437,10 +383,8 @@ class DataStore {
       department: newUser.department || undefined,
     };
 
-    users.push(created);
-    writeKey(STORAGE_KEYS.USERS, users);
-    clearMark(STORAGE_KEYS.TOMB_USERS, created.id);
-    this.enqueue('user', 'upsert', created.id, created);
+    this.state.users = [...this.state.users, created];
+    void this.persistUser(created);
     if (newUser.password) void this.setUserPassword(created.id, newUser.password);
 
     this.addAuditLog(
@@ -454,16 +398,13 @@ class DataStore {
   }
 
   deleteUser(userId: string): boolean {
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-    const target = users.find((u) => u.id === userId);
+    const target = this.state.users.find((u) => u.id === userId);
     if (!target) return false;
 
-    addMark(STORAGE_KEYS.TOMB_USERS, userId);
-    writeKey(
-      STORAGE_KEYS.USERS,
-      users.filter((u) => u.id !== userId)
-    );
-    this.enqueue('user', 'delete', userId);
+    this.state.users = this.state.users.filter((u) => u.id !== userId);
+    void db.deleteUserFromSupabase(userId).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus akun di database.');
+    });
 
     this.addAuditLog(
       'DELETE',
@@ -475,38 +416,40 @@ class DataStore {
     return true;
   }
 
+  private async persistUser(user: User): Promise<void> {
+    const ok = await db.upsertUserToSupabase(user);
+    if (!ok) this.failAndReload('Gagal menyimpan akun ke database.');
+  }
+
   // -------------------------------------------------------------------------
   // Registers
   // -------------------------------------------------------------------------
   getRegisters(): Register[] {
-    const regs = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-    if (!Array.isArray(regs)) return [];
-    return regs
-      .filter((r) => !isMarked(STORAGE_KEYS.TOMB_REGISTERS, r.id || r.code))
-      .filter((r) => !isMarked(STORAGE_KEYS.TOMB_REGISTERS, r.code))
-      .sort((a, b) => a.displayOrder - b.displayOrder);
+    return [...this.state.registers].sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   getRegisterByCode(code: string): Register | undefined {
-    return this.getRegisters().find((r) => r.code === code || r.id === code);
+    return this.state.registers.find((r) => r.code === code || r.id === code);
   }
 
   updateRegister(codeOrId: string, updatedData: Partial<Register>): boolean {
-    const regs = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-    const idx = regs.findIndex((r) => r.code === codeOrId || r.id === codeOrId);
+    const idx = this.state.registers.findIndex(
+      (r) => r.code === codeOrId || r.id === codeOrId
+    );
     if (idx === -1) return false;
 
-    const oldReg = regs[idx];
+    const oldReg = this.state.registers[idx];
     const updatedReg: Register = {
       ...oldReg,
       ...updatedData,
       id: oldReg.id,
       code: updatedData.code ? updatedData.code.trim().toUpperCase() : oldReg.code,
     };
+    this.state.registers = this.state.registers.map((r, i) => (i === idx ? updatedReg : r));
 
-    regs[idx] = updatedReg;
-    writeKey(STORAGE_KEYS.REGISTERS, regs);
-    this.enqueue('register', 'upsert', updatedReg.id, updatedReg);
+    void db.upsertRegistersToSupabase([updatedReg]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan register ke database.');
+    });
 
     this.addAuditLog(
       'UPDATE',
@@ -524,8 +467,6 @@ class DataStore {
     category?: 'B1-B19' | 'Register Tambahan';
     description?: string;
   }): { success: boolean; register?: Register; message?: string } {
-    const regs = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-
     let code = newRegData.code?.trim().toUpperCase();
     if (!code) {
       const rCodes = this.getRegisters()
@@ -546,17 +487,13 @@ class DataStore {
 
     const newReg: Register = {
       id: code,
-      code: code,
+      code,
       name: newRegData.name.trim(),
       category: newRegData.category || 'Register Tambahan',
       description: newRegData.description?.trim() || undefined,
-      displayOrder: this.getRegisters().length + 1,
+      displayOrder: this.state.registers.length + 1,
       isActive: true,
     };
-
-    regs.push(newReg);
-    writeKey(STORAGE_KEYS.REGISTERS, regs);
-    clearMark(STORAGE_KEYS.TOMB_REGISTERS, code);
 
     const newFields: RegisterField[] = [
       { id: `f_${code}_1`, registerId: code, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
@@ -566,14 +503,14 @@ class DataStore {
       { id: `f_${code}_5`, registerId: code, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
     ];
 
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    writeKey(STORAGE_KEYS.FIELDS, [...allFields, ...newFields]);
+    this.state.registers = [...this.state.registers, newReg];
+    this.state.fields = [...this.state.fields, ...newFields];
 
-    this.enqueue('register', 'upsert', newReg.id, newReg);
-    newFields.forEach((f) => {
-      clearMark(STORAGE_KEYS.TOMB_FIELDS, f.id);
-      this.enqueue('field', 'upsert', f.id, f);
-    });
+    void (async () => {
+      const okReg = await db.upsertRegistersToSupabase([newReg]);
+      const okFields = await db.upsertFieldsToSupabase(newFields);
+      if (!okReg || !okFields) this.failAndReload('Gagal menyimpan register baru ke database.');
+    })();
 
     this.addAuditLog(
       'CREATE',
@@ -586,28 +523,20 @@ class DataStore {
   }
 
   deleteRegister(codeOrId: string): boolean {
-    const regs = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-    const idx = regs.findIndex((r) => r.code === codeOrId || r.id === codeOrId);
+    const idx = this.state.registers.findIndex(
+      (r) => r.code === codeOrId || r.id === codeOrId
+    );
     if (idx === -1) return false;
 
-    const reg = regs[idx];
+    const reg = this.state.registers[idx];
     const regKey = reg.id || reg.code;
 
-    regs.splice(idx, 1);
-    writeKey(STORAGE_KEYS.REGISTERS, regs);
-    addMark(STORAGE_KEYS.TOMB_REGISTERS, regKey);
-    if (reg.code && reg.code !== regKey) addMark(STORAGE_KEYS.TOMB_REGISTERS, reg.code);
+    this.state.registers = this.state.registers.filter((_, i) => i !== idx);
+    this.state.fields = this.state.fields.filter((f) => f.registerId !== regKey);
 
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    allFields
-      .filter((f) => f.registerId === regKey)
-      .forEach((f) => addMark(STORAGE_KEYS.TOMB_FIELDS, f.id));
-    writeKey(
-      STORAGE_KEYS.FIELDS,
-      allFields.filter((f) => f.registerId !== regKey)
-    );
-
-    this.enqueue('register', 'delete', regKey);
+    void db.deleteRegisterFromSupabase(regKey).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus register di database.');
+    });
 
     this.addAuditLog(
       'DELETE',
@@ -623,34 +552,24 @@ class DataStore {
   // Fields
   // -------------------------------------------------------------------------
   getFieldsByRegisterId(registerId: string): RegisterField[] {
-    const found = this.getAllFields()
+    const found = this.state.fields
       .filter((f) => f.registerId === registerId && f.isActive)
       .sort((a, b) => a.displayOrder - b.displayOrder);
     if (found.length > 0) return found;
 
-    // Sebelum hydrate pertama selesai, pakai katalog bawaan sebagai tampilan
-    // awal. Setelah database termuat, daftar kolom murni berasal dari DB —
-    // kolom yang dihapus tidak boleh muncul lagi sebagai "default".
     if (!this.initialized) {
-      const initFound = INITIAL_FIELDS.filter(
-        (f) => f.registerId === registerId && f.isActive && !isMarked(STORAGE_KEYS.TOMB_FIELDS, f.id)
-      );
-      if (initFound.length > 0) return initFound;
+      return INITIAL_FIELDS.filter((f) => f.registerId === registerId && f.isActive);
     }
-
     return [];
   }
 
   getAllFields(): RegisterField[] {
-    const stored = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    if (!Array.isArray(stored)) return [];
-    return stored.filter((f) => !isMarked(STORAGE_KEYS.TOMB_FIELDS, f.id));
+    return this.state.fields;
   }
 
   saveFieldsForRegister(registerId: string, fields: RegisterField[]): void {
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    const oldRegFields = allFields.filter((f) => f.registerId === registerId);
-    const otherFields = allFields.filter((f) => f.registerId !== registerId);
+    const oldRegFields = this.state.fields.filter((f) => f.registerId === registerId);
+    const otherFields = this.state.fields.filter((f) => f.registerId !== registerId);
 
     const normalized = fields.map((f, idx) => ({
       ...f,
@@ -660,18 +579,19 @@ class DataStore {
     }));
 
     const newIds = new Set(normalized.map((f) => f.id));
-    oldRegFields
-      .filter((f) => !newIds.has(f.id))
-      .forEach((f) => {
-        addMark(STORAGE_KEYS.TOMB_FIELDS, f.id);
-        this.enqueue('field', 'delete', f.id);
-      });
+    const removed = oldRegFields.filter((f) => !newIds.has(f.id));
 
-    writeKey(STORAGE_KEYS.FIELDS, [...otherFields, ...normalized]);
-    normalized.forEach((f) => {
-      clearMark(STORAGE_KEYS.TOMB_FIELDS, f.id);
-      this.enqueue('field', 'upsert', f.id, f);
-    });
+    this.state.fields = [...otherFields, ...normalized];
+
+    void (async () => {
+      const okUpsert = await db.upsertFieldsToSupabase(normalized);
+      const deleteResults = await Promise.all(
+        removed.map((f) => db.deleteFieldFromSupabase(f.id))
+      );
+      if (!okUpsert || deleteResults.some((ok) => !ok)) {
+        this.failAndReload('Gagal menyimpan struktur kolom ke database.');
+      }
+    })();
 
     this.addAuditLog(
       'REKAP_CONFIG',
@@ -700,37 +620,33 @@ class DataStore {
   }
 
   addField(field: Omit<RegisterField, 'id'>): RegisterField {
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
     const newField: RegisterField = {
       ...field,
       id: `f_${field.registerId}_${Date.now()}`,
     };
-    allFields.push(newField);
-    writeKey(STORAGE_KEYS.FIELDS, allFields);
-    clearMark(STORAGE_KEYS.TOMB_FIELDS, newField.id);
-    this.enqueue('field', 'upsert', newField.id, newField);
+    this.state.fields = [...this.state.fields, newField];
+    void db.upsertFieldsToSupabase([newField]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan kolom baru ke database.');
+    });
     notifyListeners();
     return newField;
   }
 
   updateField(updatedField: RegisterField): void {
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    const idx = allFields.findIndex((f) => f.id === updatedField.id);
+    const idx = this.state.fields.findIndex((f) => f.id === updatedField.id);
     if (idx === -1) return;
-    allFields[idx] = updatedField;
-    writeKey(STORAGE_KEYS.FIELDS, allFields);
-    this.enqueue('field', 'upsert', updatedField.id, updatedField);
+    this.state.fields = this.state.fields.map((f, i) => (i === idx ? updatedField : f));
+    void db.upsertFieldsToSupabase([updatedField]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan kolom ke database.');
+    });
     notifyListeners();
   }
 
   deleteField(fieldId: string): void {
-    const allFields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    addMark(STORAGE_KEYS.TOMB_FIELDS, fieldId);
-    writeKey(
-      STORAGE_KEYS.FIELDS,
-      allFields.filter((f) => f.id !== fieldId)
-    );
-    this.enqueue('field', 'delete', fieldId);
+    this.state.fields = this.state.fields.filter((f) => f.id !== fieldId);
+    void db.deleteFieldFromSupabase(fieldId).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus kolom di database.');
+    });
     notifyListeners();
   }
 
@@ -738,30 +654,30 @@ class DataStore {
   // Records
   // -------------------------------------------------------------------------
   getAllRecords(): RecordItem[] {
-    const stored = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
-    if (!Array.isArray(stored)) return [];
-    return stored.filter(
-      (r) => !r.deletedAt && !isMarked(STORAGE_KEYS.TOMB_RECORDS, r.id)
-    );
+    return this.state.records.filter((r) => !r.deletedAt);
   }
 
   getRecords(registerId: string): RecordItem[] {
     return this.getAllRecords()
       .filter((r) => r.registerId === registerId)
       .sort((a, b) => {
-        const seqA = a.values?._sequence_number ?? parseInt(String(a.values?.no_urut || '0'), 10) ?? 0;
-        const seqB = b.values?._sequence_number ?? parseInt(String(b.values?.no_urut || '0'), 10) ?? 0;
+        const seqA =
+          a.values?._sequence_number ?? parseInt(String(a.values?.no_urut || '0'), 10) ?? 0;
+        const seqB =
+          b.values?._sequence_number ?? parseInt(String(b.values?.no_urut || '0'), 10) ?? 0;
         if (seqA !== seqB) return seqA - seqB;
         return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       });
   }
 
   getRecordById(recordId: string): RecordItem | undefined {
-    return this.getAllRecords().find((r) => r.id === recordId);
+    return this.state.records.find((r) => r.id === recordId && !r.deletedAt);
   }
 
   getRegisterNextSequenceNumber(registerId: string): { nextNum: number; formatted: string } {
-    const active = this.getAllRecords().filter((r) => r.registerId === registerId);
+    const active = this.state.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
     const used = new Set<number>();
     let minVal = Infinity;
 
@@ -787,13 +703,12 @@ class DataStore {
   }
 
   createRecord(registerId: string, values: Record<string, any>): RecordItem {
-    const allRecords = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
 
-    const activeRegRecords = allRecords.filter(
-      (r) => r.registerId === registerId && !r.deletedAt && !isMarked(STORAGE_KEYS.TOMB_RECORDS, r.id)
+    const activeRegRecords = this.state.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
     );
 
     const existingNoUruts = new Set<string>();
@@ -819,7 +734,10 @@ class DataStore {
 
     if (existingSeqNums.has(assignedSeqNum) || existingNoUruts.has(assignedNoUrut)) {
       let candidate = assignedSeqNum + 1;
-      while (existingSeqNums.has(candidate) || existingNoUruts.has(formatSequenceNumber(candidate))) {
+      while (
+        existingSeqNums.has(candidate) ||
+        existingNoUruts.has(formatSequenceNumber(candidate))
+      ) {
         candidate++;
       }
       assignedSeqNum = candidate;
@@ -848,13 +766,13 @@ class DataStore {
       refRegisterCode: refRegisterCode || undefined,
       refRecordId: refRecordId || undefined,
       refKeyValue: refKeyValue || undefined,
-      _synced: false,
+      _synced: true,
     };
 
-    allRecords.unshift(newRecord);
-    writeKey(STORAGE_KEYS.RECORDS, allRecords);
-    clearMark(STORAGE_KEYS.TOMB_RECORDS, newRecord.id);
-    this.enqueue('record', 'upsert', newRecord.id, newRecord);
+    this.state.records = [newRecord, ...this.state.records];
+    void db.upsertRecordToSupabase(newRecord).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan data ke database.');
+    });
 
     const reg = this.getRegisterByCode(registerId);
     this.addAuditLog(
@@ -868,14 +786,14 @@ class DataStore {
   }
 
   updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
-    const allRecords = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
-    const idx = allRecords.findIndex((r) => r.id === recordId);
+    const idx = this.state.records.findIndex((r) => r.id === recordId);
     if (idx === -1) return undefined;
 
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
-    const oldRec = allRecords[idx];
+    const oldRec = this.state.records[idx];
+    if (oldRec.deletedAt) return undefined;
 
     // Nomor urut tidak berubah saat edit.
     const lockedNoUrut =
@@ -906,12 +824,13 @@ class DataStore {
       refRegisterCode: refRegisterCode || undefined,
       refRecordId: refRecordId || undefined,
       refKeyValue: refKeyValue || undefined,
-      _synced: false,
+      _synced: true,
     };
 
-    allRecords[idx] = updatedRecord;
-    writeKey(STORAGE_KEYS.RECORDS, allRecords);
-    this.enqueue('record', 'upsert', recordId, updatedRecord);
+    this.state.records = this.state.records.map((r, i) => (i === idx ? updatedRecord : r));
+    void db.upsertRecordToSupabase(updatedRecord).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan perubahan ke database.');
+    });
 
     const reg = this.getRegisterByCode(oldRec.registerId);
     this.addAuditLog(
@@ -925,20 +844,31 @@ class DataStore {
   }
 
   deleteRecord(recordId: string): boolean {
-    const allRecords = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
-    const targetRec = allRecords.find((r) => String(r.id) === String(recordId));
-    if (!targetRec) return false;
+    const idx = this.state.records.findIndex((r) => String(r.id) === String(recordId));
+    if (idx === -1) return false;
+    const targetRec = this.state.records[idx];
 
     const user = this.getCurrentUser();
     if (!user || String(user.role).toUpperCase() !== 'ADMIN') return false;
 
-    // Tombstone ditulis SEBELUM apa pun supaya tidak ada jalur yang bisa
-    // memunculkannya lagi (seed, poll, atau reload).
-    addMark(STORAGE_KEYS.TOMB_RECORDS, recordId);
+    // Hapus = tandai deleted_at di database (bukan hapus fisik), supaya semua
+    // perangkat melihat perubahan yang sama saat menarik data berikutnya.
+    const now = new Date().toISOString();
+    const marked: RecordItem = {
+      ...targetRec,
+      deletedAt: now,
+      updatedAt: now,
+      updatedBy: user.name,
+      _synced: true,
+    };
 
-    const remaining = allRecords.filter((r) => String(r.id) !== String(recordId));
-    writeKey(STORAGE_KEYS.RECORDS, remaining);
-    this.enqueue('record', 'delete', recordId);
+    this.state.records = this.state.records.filter(
+      (r) => String(r.id) !== String(recordId)
+    );
+
+    void db.upsertRecordToSupabase(marked).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus data di database.');
+    });
 
     const reg = this.getRegisterByCode(targetRec.registerId);
     this.addAuditLog(
@@ -955,35 +885,37 @@ class DataStore {
   // Rekap
   // -------------------------------------------------------------------------
   getRekapConfigs(): RekapColumnConfig[] {
-    return this.getAllRekapConfigs()
+    return this.state.rekap
       .filter((c) => c.isActive)
       .sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   getAllRekapConfigs(): RekapColumnConfig[] {
-    const stored = readKey<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, []);
-    if (!Array.isArray(stored)) return [];
-    return stored.filter((c) => !isMarked(STORAGE_KEYS.TOMB_REKAP, c.id));
+    return [...this.state.rekap].sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   saveRekapConfigs(configs: RekapColumnConfig[]): void {
-    const previous = readKey<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, []);
     const nextIds = new Set(configs.map((c) => c.id));
+    const removed = this.state.rekap.filter((c) => !nextIds.has(c.id));
 
-    previous
-      .filter((c) => !nextIds.has(c.id))
-      .forEach((c) => {
-        addMark(STORAGE_KEYS.TOMB_REKAP, c.id);
-        this.enqueue('rekap', 'delete', c.id);
-      });
+    this.state.rekap = configs;
 
-    writeKey(STORAGE_KEYS.REKAP_CONFIGS, configs);
-    configs.forEach((c) => {
-      clearMark(STORAGE_KEYS.TOMB_REKAP, c.id);
-      this.enqueue('rekap', 'upsert', c.id, c);
-    });
+    void (async () => {
+      const okUpsert = await db.upsertRekapConfigsToSupabase(configs);
+      const deleteResults = await Promise.all(
+        removed.map((c) => db.deleteRekapConfigFromSupabase(c.id))
+      );
+      if (!okUpsert || deleteResults.some((ok) => !ok)) {
+        this.failAndReload('Gagal menyimpan konfigurasi rekap ke database.');
+      }
+    })();
 
-    this.addAuditLog('REKAP_CONFIG', 'REKAP', undefined, 'Memperbarui konfigurasi kolom rekap dinamis');
+    this.addAuditLog(
+      'REKAP_CONFIG',
+      'REKAP',
+      undefined,
+      'Memperbarui konfigurasi kolom rekap dinamis'
+    );
     notifyListeners();
   }
 
@@ -1220,9 +1152,7 @@ class DataStore {
   }
 
   getAuditLogs(): AuditLog[] {
-    const logs = readKey<AuditLog[]>(STORAGE_KEYS.AUDIT_LOGS, []);
-    if (!Array.isArray(logs)) return [];
-    return [...logs].sort(
+    return [...this.state.audit].sort(
       (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
     );
   }
@@ -1233,7 +1163,6 @@ class DataStore {
     recordId: string | undefined,
     details: string
   ): void {
-    const logs = readKey<AuditLog[]>(STORAGE_KEYS.AUDIT_LOGS, []);
     const user = this.getCurrentUser();
     const newLog: AuditLog = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -1246,10 +1175,9 @@ class DataStore {
       details,
       timestamp: new Date().toISOString(),
     };
-    logs.unshift(newLog);
-    if (logs.length > 500) logs.length = 500;
-    writeKey(STORAGE_KEYS.AUDIT_LOGS, logs);
-    this.enqueue('audit', 'upsert', newLog.id, newLog);
+
+    this.state.audit = [newLog, ...this.state.audit].slice(0, 500);
+    void db.upsertAuditLogToSupabase(newLog);
   }
 
   // -------------------------------------------------------------------------
@@ -1263,8 +1191,8 @@ class DataStore {
     return {
       ...this.sync,
       configured: db.isSupabaseConfigured(),
-      pending: Object.keys(readQueue()).length,
-      online: typeof navigator === 'undefined' ? true : navigator.onLine,
+      pending: 0,
+      online: typeof navigator === 'undefined' ? this.sync.online : navigator.onLine && this.sync.online,
     };
   }
 
@@ -1273,96 +1201,13 @@ class DataStore {
     notifyListeners();
   }
 
-  private enqueue(entity: QueueEntity, op: 'upsert' | 'delete', id: string, payload?: any): void {
-    if (!db.isSupabaseConfigured()) return;
-    const q = readQueue();
-    const key = `${entity}:${id}`;
-    q[key] = {
-      key,
-      entity,
-      op,
-      id,
-      payload,
-      attempts: q[key]?.attempts ?? 0,
-      queuedAt: new Date().toISOString(),
-    };
-    writeQueue(q);
-    void this.flushQueue();
-  }
-
-  async flushQueue(): Promise<void> {
-    if (this.flushing || !db.isSupabaseConfigured()) return;
-    this.flushing = true;
-
-    let q = readQueue();
-    let changed = false;
-    let lastError: string | null = null;
-
-    for (const op of Object.values(q)) {
-      if (!q[op.key]) continue;
-      const result = await this.runOp(op);
-      if (result.ok) {
-        delete q[op.key];
-        changed = true;
-      } else {
-        op.attempts += 1;
-        op.error = result.error;
-        lastError = result.error ?? 'Gagal mengirim data.';
-      }
-    }
-
-    writeQueue(q);
-    this.flushing = false;
-    this.sync.pending = Object.keys(q).length;
-    this.sync.lastError = lastError;
-    this.sync.online = this.sync.pending === 0 || !lastError;
-    if (changed) this.sync.lastSyncAt = new Date().toISOString();
+  private failAndReload(message: string): void {
+    this.sync.lastError = message;
     notifyListeners();
+    void this.hydrate();
   }
 
-  private async runOp(op: QueueOp): Promise<{ ok: boolean; error?: string }> {
-    try {
-      let ok = false;
-      switch (op.entity) {
-        case 'record':
-          ok = op.op === 'delete'
-            ? await db.deleteRecordFromSupabase(op.id)
-            : await db.upsertRecordToSupabase(op.payload as RecordItem);
-          break;
-        case 'register':
-          ok = op.op === 'delete'
-            ? await db.deleteRegisterFromSupabase(op.id)
-            : (await db.upsertRegistersToSupabase([op.payload as Register]));
-          break;
-        case 'field':
-          ok = op.op === 'delete'
-            ? await db.deleteFieldFromSupabase(op.id)
-            : await db.upsertFieldsToSupabase([op.payload as RegisterField]);
-          break;
-        case 'rekap':
-          ok = op.op === 'delete'
-            ? await db.deleteRekapConfigFromSupabase(op.id)
-            : await db.upsertRekapConfigsToSupabase([op.payload as RekapColumnConfig]);
-          break;
-        case 'user':
-          ok = op.op === 'delete'
-            ? await db.deleteUserFromSupabase(op.id)
-            : await db.upsertUserToSupabase(op.payload as User);
-          break;
-        case 'audit':
-          ok = await db.upsertAuditLogToSupabase(op.payload as AuditLog);
-          break;
-      }
-      return ok ? { ok } : { ok, error: 'Permintaan ditolak database.' };
-    } catch (e: any) {
-      return { ok: false, error: e?.message || 'Gagal menghubungi database.' };
-    }
-  }
-
-  /**
-   * Muat ulang seluruh state dari Supabase. Database yang menang; antrean
-   * lokal (belum terkirim) ditimpa di atasnya supaya edit offline tidak hilang.
-   */
+  /** Muat ulang seluruh state dari Supabase (satu-satunya sumber data). */
   private async hydrate(): Promise<void> {
     const health = await db.checkDatabaseHealth();
     this.health = health;
@@ -1371,7 +1216,7 @@ class DataStore {
     this.sync.authReady = health.authReady;
 
     if (!health.configured) {
-      this.sync.lastError = 'Kredensial Supabase belum diatur.';
+      this.sync.lastError = 'Kredensial database belum diatur.';
       notifyListeners();
       return;
     }
@@ -1403,9 +1248,6 @@ class DataStore {
       await db.upsertFieldsToSupabase(INITIAL_FIELDS);
       registers = (await db.fetchRegistersFromSupabase()) || [];
     }
-
-    // Katalog kolom/rekap kosong (instalasi baru atau migrasi parsial):
-    // isi sekali dari katalog bawaan, setelah itu DB yang menentukan.
     if (health.counts.fields === 0) {
       await db.upsertFieldsToSupabase(INITIAL_FIELDS);
     }
@@ -1421,124 +1263,30 @@ class DataStore {
       db.fetchAuditLogsFromSupabase(500),
     ]);
 
-    if (fields) {
-      writeKey(
-        STORAGE_KEYS.FIELDS,
-        fields.filter((f) => !isMarked(STORAGE_KEYS.TOMB_FIELDS, f.id))
-      );
-    }
-    if (users) {
-      writeKey(STORAGE_KEYS.USERS, users);
-    }
-    if (rekap) {
-      writeKey(
-        STORAGE_KEYS.REKAP_CONFIGS,
-        rekap.filter((c) => !isMarked(STORAGE_KEYS.TOMB_REKAP, c.id))
-      );
-    } else if (readKey<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, []).length === 0) {
-      // Tabel rekap_configs belum dibuat (SQL belum dijalankan): tetap tampilkan
-      // konfigurasi bawaan agar menu rekap berfungsi, tanpa menulis ke database.
-      writeKey(STORAGE_KEYS.REKAP_CONFIGS, INITIAL_REKAP_CONFIGS);
-    }
-    if (records) {
-      const cleaned = records.filter(
-        (r) => !r.deletedAt && !isMarked(STORAGE_KEYS.TOMB_RECORDS, r.id)
-      );
-      writeKey(STORAGE_KEYS.RECORDS, cleaned);
-      const latest = cleaned.reduce(
-        (acc, r) => (r.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
-        ''
-      );
-      this.cursor = latest || new Date().toISOString();
-    }
-    if (logs) writeKey(STORAGE_KEYS.AUDIT_LOGS, logs);
+    this.state = {
+      registers,
+      fields: fields ?? [],
+      users: users ?? [],
+      rekap: rekap ?? [],
+      records: (records ?? []).filter((r) => !r.deletedAt),
+      audit: logs ?? [],
+    };
 
-    writeKey(
-      STORAGE_KEYS.REGISTERS,
-      registers.filter(
-        (r) =>
-          !isMarked(STORAGE_KEYS.TOMB_REGISTERS, r.id) &&
-          !isMarked(STORAGE_KEYS.TOMB_REGISTERS, r.code)
-      )
+    const latest = this.state.records.reduce(
+      (acc, r) => (r.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
+      ''
     );
-
-    this.applyPendingOverlay();
+    this.cursor = latest || new Date().toISOString();
 
     this.sync.tablesReady = true;
     this.sync.lastError = null;
     this.sync.lastSyncAt = new Date().toISOString();
+    this.lastFullRefreshAt = Date.now();
+    this.initialized = true;
     notifyListeners();
-
-    await this.flushQueue();
   }
 
-  /** Timpa cache dengan operasi yang belum terkirim (upsert/delete lokal). */
-  private applyPendingOverlay(): void {
-    const q = readQueue();
-    const ops = Object.values(q);
-    if (ops.length === 0) return;
-
-    const records = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
-    const registers = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-    const fields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    const rekap = readKey<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, []);
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-
-    const upsert = <T extends { id: string }>(list: T[], item: T, front = false): T[] => {
-      const idx = list.findIndex((x) => x.id === item.id);
-      if (idx === -1) return front ? [item, ...list] : [...list, item];
-      const copy = [...list];
-      copy[idx] = { ...copy[idx], ...item };
-      return copy;
-    };
-
-    let nextRecords = records;
-    let nextRegisters = registers;
-    let nextFields = fields;
-    let nextRekap = rekap;
-    let nextUsers = users;
-
-    ops.forEach((op) => {
-      const isDelete = op.op === 'delete';
-      switch (op.entity) {
-        case 'record':
-          nextRecords = isDelete
-            ? nextRecords.filter((r) => r.id !== op.id)
-            : upsert(nextRecords, op.payload as RecordItem, true);
-          break;
-        case 'register':
-          nextRegisters = isDelete
-            ? nextRegisters.filter((r) => r.id !== op.id)
-            : upsert(nextRegisters, op.payload as Register);
-          break;
-        case 'field':
-          nextFields = isDelete
-            ? nextFields.filter((f) => f.id !== op.id)
-            : upsert(nextFields, op.payload as RegisterField);
-          break;
-        case 'rekap':
-          nextRekap = isDelete
-            ? nextRekap.filter((c) => c.id !== op.id)
-            : upsert(nextRekap, op.payload as RekapColumnConfig);
-          break;
-        case 'user':
-          nextUsers = isDelete
-            ? nextUsers.filter((u) => u.id !== op.id)
-            : upsert(nextUsers, op.payload as User);
-          break;
-        default:
-          break;
-      }
-    });
-
-    writeKey(STORAGE_KEYS.RECORDS, nextRecords);
-    writeKey(STORAGE_KEYS.REGISTERS, nextRegisters);
-    writeKey(STORAGE_KEYS.FIELDS, nextFields);
-    writeKey(STORAGE_KEYS.REKAP_CONFIGS, nextRekap);
-    writeKey(STORAGE_KEYS.USERS, nextUsers);
-  }
-
-  /** Polling ringan: hanya record yang berubah sejak kursor terakhir. */
+  /** Polling inkremental: hanya baris yang berubah sejak kunjungan terakhir. */
   async pollSupabaseData(): Promise<void> {
     if (!db.isSupabaseConfigured() || !this.sync.tablesReady) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) {
@@ -1549,48 +1297,51 @@ class DataStore {
 
     this.pollTick += 1;
     try {
+      if (Date.now() - this.lastFullRefreshAt > FULL_REFRESH_MS) {
+        await this.hydrate();
+        return;
+      }
+
       const since = this.cursor || new Date(Date.now() - 60_000).toISOString();
       const changed = await db.fetchRecordsSinceSupabase(since);
 
       if (changed && changed.length > 0) {
-        const records = readKey<RecordItem[]>(STORAGE_KEYS.RECORDS, []);
-        const map = new Map(records.map((r) => [r.id, r]));
+        const map = new Map(this.state.records.map((r) => [r.id, r]));
         let touched = false;
         let newest = this.cursor || '';
 
         changed.forEach((remote) => {
-          if (isMarked(STORAGE_KEYS.TOMB_RECORDS, remote.id)) return;
           if (remote.deletedAt) {
             if (map.delete(remote.id)) touched = true;
-            return;
+          } else {
+            map.set(remote.id, remote);
+            touched = true;
           }
-          map.set(remote.id, remote);
-          touched = true;
           if (remote.updatedAt > newest) newest = remote.updatedAt;
         });
 
         if (touched) {
-          writeKey(STORAGE_KEYS.RECORDS, Array.from(map.values()));
+          this.state.records = Array.from(map.values());
           this.sync.lastSyncAt = new Date().toISOString();
           this.sync.online = true;
         }
         if (newest) this.cursor = newest;
       }
 
-      if (this.pollTick % 5 === 0) {
+      if (this.pollTick % 6 === 0) {
         const logs = await db.fetchAuditLogsFromSupabase(500);
-        if (logs) writeKey(STORAGE_KEYS.AUDIT_LOGS, logs);
+        if (logs) this.state.audit = logs;
       }
 
-      await this.flushQueue();
+      this.sync.lastError = null;
     } catch (e) {
-      console.warn('Poll Supabase gagal:', e);
+      console.warn('Poll database gagal:', e);
       this.sync.online = false;
     }
     notifyListeners();
   }
 
-  /** Muat ulang penuh (dipakai realtime, fokus jendela, tombol Sinkron). */
+  /** Muat ulang penuh (realtime, fokus jendela, tombol Sinkron). */
   async refreshAll(): Promise<void> {
     if (!db.isSupabaseConfigured()) return;
     await this.hydrate();
@@ -1601,7 +1352,7 @@ class DataStore {
     this.refreshTimer = setTimeout(() => {
       this.refreshTimer = null;
       void this.hydrate();
-    }, 1200);
+    }, 800);
   }
 
   private setupAutoSyncListeners(): void {
@@ -1632,21 +1383,19 @@ class DataStore {
     this.initPromise = (async () => {
       if (!db.isSupabaseConfigured()) {
         this.sync.configured = false;
-        this.sync.lastError = 'Kredensial Supabase belum diatur.';
+        this.sync.lastError = 'Kredensial database belum diatur.';
         notifyListeners();
         return;
       }
 
       this.setupAutoSyncListeners();
       await this.hydrate();
-      this.initialized = true;
-      notifyListeners();
 
       if (!this.realtimeOff) {
         try {
           this.realtimeOff = db.subscribeSupabaseRealtime(() => this.scheduleRefresh());
         } catch (e) {
-          console.warn('Realtime tidak tersedia, fallback ke polling:', e);
+          console.warn('Realtime tidak tersedia, memakai polling:', e);
         }
       }
     })();
@@ -1661,45 +1410,19 @@ class DataStore {
   // -------------------------------------------------------------------------
   // Backup / restore
   // -------------------------------------------------------------------------
-  /** Kirim seluruh cache lokal ke Supabase (pengganti "simpan ke source code"). */
+  /** Semua data sudah ada di database; tombol ini memuat ulang dari pusat data. */
   async pushAllToSupabase(): Promise<{ success: boolean; message: string }> {
     if (!db.isSupabaseConfigured()) {
-      return { success: false, message: 'Supabase belum terhubung.' };
+      return { success: false, message: 'Database belum terhubung.' };
     }
-
-    const registers = readKey<Register[]>(STORAGE_KEYS.REGISTERS, []);
-    const fields = readKey<RegisterField[]>(STORAGE_KEYS.FIELDS, []);
-    const rekap = readKey<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, []);
-    const users = readKey<User[]>(STORAGE_KEYS.USERS, []);
-    const records = this.getAllRecords();
-
-    const results = await Promise.all([
-      db.upsertRegistersToSupabase(registers),
-      db.upsertFieldsToSupabase(fields),
-      db.upsertRecordsToSupabase(records),
-    ]);
-
-    await Promise.all(users.map((u) => db.upsertUserToSupabase(u)));
-    if (this.health?.tables.rekap_configs) await db.upsertRekapConfigsToSupabase(rekap);
-
-    const ok = results.every(Boolean);
-    if (ok) {
-      this.sync.lastSyncAt = new Date().toISOString();
-      this.sync.lastError = null;
-    } else {
-      this.sync.lastError = 'Sebagian data gagal dikirim ke Supabase.';
-    }
-    notifyListeners();
-
+    await this.refreshAll();
     return {
-      success: ok,
-      message: ok
-        ? `Berhasil mengirim ${registers.length} register, ${fields.length} kolom, ${records.length} data, dan ${users.length} akun ke Supabase.`
-        : 'Sebagian data gagal dikirim. Periksa menu Database & SQL.',
+      success: true,
+      message: `Data dimuat ulang dari database: ${this.state.registers.length} register, ${this.state.fields.length} kolom, ${this.getAllRecords().length} data.`,
     };
   }
 
-  /** Pulihkan backup JSON langsung ke Supabase + cache. */
+  /** Pulihkan backup JSON langsung ke database. */
   async restoreBackup(payload: {
     registers?: Register[];
     fields?: RegisterField[];
@@ -1707,7 +1430,7 @@ class DataStore {
     rekapConfigs?: RekapColumnConfig[];
   }): Promise<{ success: boolean; message: string }> {
     if (!db.isSupabaseConfigured()) {
-      return { success: false, message: 'Supabase belum terhubung.' };
+      return { success: false, message: 'Database belum terhubung.' };
     }
 
     const registers = Array.isArray(payload.registers) ? payload.registers : [];
@@ -1715,38 +1438,29 @@ class DataStore {
     const records = Array.isArray(payload.records) ? payload.records : [];
     const rekap = Array.isArray(payload.rekapConfigs) ? payload.rekapConfigs : [];
 
-    if (registers.length) {
-      writeKey(STORAGE_KEYS.REGISTERS, registers);
-      await db.upsertRegistersToSupabase(registers);
-    }
-    if (fields.length) {
-      writeKey(STORAGE_KEYS.FIELDS, fields);
-      await db.upsertFieldsToSupabase(fields);
-    }
-    if (records.length) {
-      writeKey(STORAGE_KEYS.RECORDS, records);
-      await db.upsertRecordsToSupabase(records);
-    }
-    if (rekap.length) {
-      writeKey(STORAGE_KEYS.REKAP_CONFIGS, rekap);
-      await db.upsertRekapConfigsToSupabase(rekap);
-    }
+    const results: boolean[] = [];
+    if (registers.length) results.push(await db.upsertRegistersToSupabase(registers));
+    if (fields.length) results.push(await db.upsertFieldsToSupabase(fields));
+    if (records.length) results.push(await db.upsertRecordsToSupabase(records));
+    if (rekap.length) results.push(await db.upsertRekapConfigsToSupabase(rekap));
 
-    this.sync.lastSyncAt = new Date().toISOString();
-    notifyListeners();
+    await this.refreshAll();
+
+    const ok = results.every(Boolean);
     return {
-      success: true,
-      message: `Restore selesai: ${registers.length} register, ${fields.length} kolom, ${records.length} data, ${rekap.length} kolom rekap.`,
+      success: ok,
+      message: ok
+        ? `Restore selesai: ${registers.length} register, ${fields.length} kolom, ${records.length} data, ${rekap.length} kolom rekap.`
+        : 'Sebagian data gagal dipulihkan ke database.',
     };
   }
 
-  /** Hanya membersihkan cache browser; database tidak disentuh. */
+  /** Tidak ada data lokal; cukup tarik ulang dari database. */
   resetToDefaultData(): void {
-    if (typeof localStorage === 'undefined') return;
-    [STORAGE_KEYS.REGISTERS, STORAGE_KEYS.FIELDS, STORAGE_KEYS.RECORDS, STORAGE_KEYS.REKAP_CONFIGS, STORAGE_KEYS.AUDIT_LOGS, STORAGE_KEYS.USERS].forEach(
-      (k) => localStorage.removeItem(k)
-    );
+    this.state = emptyState();
+    this.initialized = false;
     notifyListeners();
+    void this.hydrate();
   }
 
   // -------------------------------------------------------------------------
@@ -1763,7 +1477,9 @@ class DataStore {
     if (reg.code === 'B4') return 'no_surat';
     if (reg.code === 'B5') return 'no_penangkapan';
 
-    const keyField = fields.find((f) => f.fieldKey.startsWith('no_') && f.fieldKey !== 'no_urut');
+    const keyField = fields.find(
+      (f) => f.fieldKey.startsWith('no_') && f.fieldKey !== 'no_urut'
+    );
     if (keyField) return keyField.fieldKey;
 
     const nonSeq = fields.find((f) => f.fieldKey !== 'no_urut');

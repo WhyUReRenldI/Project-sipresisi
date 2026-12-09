@@ -62,6 +62,43 @@ export default function App() {
     );
   }
 
+  // Seluruh data dibaca dari database: tunggu pemuatan pertama selesai agar
+  // tabel tidak tampil kosong lalu terisi.
+  if (!store.isInitialized()) {
+    const sync = store.getSyncState();
+    return (
+      <div className="min-h-screen w-full bg-[#0d0f12] text-slate-200 flex flex-col items-center justify-center gap-4 p-6">
+        <div className="h-10 w-10 rounded-full border-2 border-slate-700 border-t-blue-500 animate-spin" />
+        <div className="text-center space-y-1">
+          <p className="text-sm font-bold">Memuat data register…</p>
+          <p className="text-xs text-slate-400">
+            Mengambil data terbaru dari pusat data.
+          </p>
+          {sync.lastError && (
+            <p className="text-xs text-amber-300 max-w-md">{sync.lastError}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void store.refreshAll()}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold"
+          >
+            Coba Lagi
+          </button>
+          <button
+            onClick={() => {
+              store.logout();
+              setActiveView('dashboard');
+            }}
+            className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+          >
+            Keluar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-100 font-sans text-slate-800 antialiased">
       <div className="flex flex-col w-full h-full">
