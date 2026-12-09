@@ -82,6 +82,43 @@ function setItem<T>(key: string, value: T): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Deletion tombstones
+//
+// Hapus data harus "lengket". Tanpa tombstone, sebuah baris yang dihapus akan
+// hidup lagi dari dua sumber:
+//   1. INITIAL_RECORDS di-seed ulang oleh getAllRecords() begitu id-nya hilang
+//      dari localStorage.
+//   2. pollSupabaseData() (jalan tiap 3 detik) menganggap baris yang masih ada
+//      di Supabase sebagai "record baru dari device lain" lalu menaruhnya lagi.
+// Tombstone mencatat id yang sudah dihapus sehingga kedua sumber di atas
+// mengabaikannya, dan penghapusan remote diulang sampai benar-benar hilang.
+// ---------------------------------------------------------------------------
+type Tombstones = Record<string, string>;
+
+function readTombstones(): Tombstones {
+  const raw = getItem<Tombstones>(STORAGE_KEYS.DELETED_IDS, {});
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function isTombstoned(id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(readTombstones(), String(id));
+}
+
+function addTombstone(id: string): void {
+  const marks = readTombstones();
+  marks[String(id)] = new Date().toISOString();
+  setItem(STORAGE_KEYS.DELETED_IDS, marks);
+}
+
+function clearTombstone(id: string): void {
+  const marks = readTombstones();
+  if (Object.prototype.hasOwnProperty.call(marks, String(id))) {
+    delete marks[String(id)];
+    setItem(STORAGE_KEYS.DELETED_IDS, marks);
+  }
+}
+
 // Store Class / Controller
 class DataStore {
   // Users & Auth
@@ -623,7 +660,8 @@ class DataStore {
     const merged = [...stored];
 
     INITIAL_RECORDS.forEach((initR) => {
-      if (!storedIds.has(initR.id)) {
+      // Jangan seed ulang baris yang sudah pernah dihapus.
+      if (!storedIds.has(initR.id) && !isTombstoned(initR.id)) {
         merged.push(initR);
         hasNew = true;
       }
@@ -875,8 +913,18 @@ class DataStore {
     const activeRecords = allRecords.filter((r) => String(r.id) !== String(recordId));
     setItem(STORAGE_KEYS.RECORDS, activeRecords);
 
-    // 2. Execute Hard Delete in Supabase SQL Database
-    deleteRecordFromSupabase(recordId);
+    // 2. Tandai sebagai tombstone supaya baris ini tidak di-seed ulang dari
+    //    INITIAL_RECORDS maupun ditarik balik oleh pollSupabaseData().
+    addTombstone(recordId);
+
+    // 3. Execute Hard Delete in Supabase SQL Database. Ditunggu (await) agar
+    //    polling 3 detik berikutnya tidak sempat membaca baris yang belum
+    //    terhapus lalu mengembalikannya ke layar.
+    void deleteRecordFromSupabase(recordId).then((ok) => {
+      if (!ok) {
+        console.warn('Remote delete pending, akan dicoba ulang oleh sinkronisasi:', recordId);
+      }
+    });
 
     // 4. Record Audit Log
     const reg = this.getRegisterByCode(targetRec.registerId) || this.getRegisters().find((r) => r.id === targetRec.registerId);
@@ -1397,6 +1445,14 @@ class DataStore {
         // Build remote map for user records
         const remoteMap = new Map<string, RecordItem>();
         userRecords.forEach((r) => {
+          // Baris yang sudah dihapus di perangkat ini tidak boleh hidup lagi,
+          // walaupun Supabase masih menyimpannya (mis. delete remote gagal).
+          if (isTombstoned(r.id)) {
+            void deleteRecordFromSupabase(r.id).then((ok) => {
+              if (ok) clearTombstone(r.id);
+            });
+            return;
+          }
           if (!r.deletedAt) {
             remoteMap.set(r.id, { ...r, _synced: true });
           }
@@ -1410,6 +1466,12 @@ class DataStore {
           if (loc.deletedAt) {
             hasChange = true;
             continue; // Purge deleted
+          }
+
+          // Sudah dihapus di perangkat ini -> jangan pernah dipertahankan.
+          if (isTombstoned(loc.id)) {
+            hasChange = true;
+            continue;
           }
 
           const rem = remoteMap.get(loc.id);
@@ -1628,7 +1690,12 @@ class DataStore {
           (r) => r.registerId !== '_sys_registers' && r.registerId !== '_sys_fields'
         );
         if (userRecords.length > 0) {
-          setItem(STORAGE_KEYS.RECORDS, userRecords);
+          // Jangan menimpa seluruh daftar dengan versi remote: baris yang sudah
+          // dihapus lokal (tombstone) akan ikut masuk kembali.
+          setItem(
+            STORAGE_KEYS.RECORDS,
+            userRecords.filter((r) => !isTombstoned(r.id))
+          );
         } else if (remoteRecords.length === 0) {
           // Push local initial records to remote if table is completely empty on Supabase
           const localRecords = this.getAllRecords();
