@@ -1267,7 +1267,7 @@ class DataStore {
       registers,
       fields: fields ?? [],
       users: users ?? [],
-      rekap: rekap ?? [],
+      rekap: rekap ?? INITIAL_REKAP_CONFIGS,
       records: (records ?? []).filter((r) => !r.deletedAt),
       audit: logs ?? [],
     };
