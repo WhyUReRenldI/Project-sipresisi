@@ -23,6 +23,7 @@ import {
   syncUserToSupabase,
   deleteUserFromSupabase,
   syncRegisterToSupabase,
+  deleteRegisterFromSupabase,
   fetchRegistersFromSupabase,
   syncFieldsToSupabase,
   fetchFieldsFromSupabase,
@@ -44,6 +45,8 @@ const STORAGE_KEYS = {
   AUDIT_LOGS: 'app_data_audit_logs_v1',
   SEQUENCES: 'app_data_sequences_v1',
   DELETED_IDS: 'app_data_deleted_record_ids_v1',
+  DELETED_REGISTERS: 'app_data_deleted_register_ids_v1',
+  DELETED_FIELDS: 'app_data_deleted_field_ids_v1',
 };
 
 type Listener = () => void;
@@ -96,27 +99,55 @@ function setItem<T>(key: string, value: T): void {
 // ---------------------------------------------------------------------------
 type Tombstones = Record<string, string>;
 
-function readTombstones(): Tombstones {
-  const raw = getItem<Tombstones>(STORAGE_KEYS.DELETED_IDS, {});
+function readTombstones(key: string): Tombstones {
+  const raw = getItem<Tombstones>(key, {});
   return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
 }
 
+function isMarked(key: string, id: string): boolean {
+  return Object.prototype.hasOwnProperty.call(readTombstones(key), String(id));
+}
+
+function addMark(key: string, id: string): void {
+  const marks = readTombstones(key);
+  marks[String(id)] = new Date().toISOString();
+  setItem(key, marks);
+}
+
+function clearMark(key: string, id: string): void {
+  const marks = readTombstones(key);
+  if (Object.prototype.hasOwnProperty.call(marks, String(id))) {
+    delete marks[String(id)];
+    setItem(key, marks);
+  }
+}
+
 function isTombstoned(id: string): boolean {
-  return Object.prototype.hasOwnProperty.call(readTombstones(), String(id));
+  return isMarked(STORAGE_KEYS.DELETED_IDS, id);
 }
 
 function addTombstone(id: string): void {
-  const marks = readTombstones();
-  marks[String(id)] = new Date().toISOString();
-  setItem(STORAGE_KEYS.DELETED_IDS, marks);
+  addMark(STORAGE_KEYS.DELETED_IDS, id);
 }
 
 function clearTombstone(id: string): void {
-  const marks = readTombstones();
-  if (Object.prototype.hasOwnProperty.call(marks, String(id))) {
-    delete marks[String(id)];
-    setItem(STORAGE_KEYS.DELETED_IDS, marks);
-  }
+  clearMark(STORAGE_KEYS.DELETED_IDS, id);
+}
+
+function isRegisterDeleted(id: string): boolean {
+  return isMarked(STORAGE_KEYS.DELETED_REGISTERS, id);
+}
+
+function addRegisterTombstone(id: string): void {
+  addMark(STORAGE_KEYS.DELETED_REGISTERS, id);
+}
+
+function isFieldDeleted(id: string): boolean {
+  return isMarked(STORAGE_KEYS.DELETED_FIELDS, id);
+}
+
+function addFieldTombstone(id: string): void {
+  addMark(STORAGE_KEYS.DELETED_FIELDS, id);
 }
 
 // Store Class / Controller
@@ -293,16 +324,18 @@ class DataStore {
     const regs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
     const existingIds = new Set(regs.map((r) => r.id || r.code));
     let hasNew = false;
-    const merged = [...regs];
+    const merged = regs.filter((r) => !isRegisterDeleted(r.id || r.code));
 
     INITIAL_REGISTERS.forEach((initR) => {
+      // Register yang pernah dihapus admin tidak boleh distub ulang.
+      if (isRegisterDeleted(initR.id) || isRegisterDeleted(initR.code)) return;
       if (!existingIds.has(initR.id) && !existingIds.has(initR.code)) {
         merged.push(initR);
         hasNew = true;
       }
     });
 
-    if (hasNew) {
+    if (hasNew || merged.length !== regs.length) {
       setItem(STORAGE_KEYS.REGISTERS, merged);
     }
 
@@ -383,6 +416,9 @@ class DataStore {
     regs.push(newReg);
     setItem(STORAGE_KEYS.REGISTERS, regs);
 
+    // Kode ini mungkin pernah dihapus lalu dibuat ulang: cabut tombstone-nya.
+    clearMark(STORAGE_KEYS.DELETED_REGISTERS, code);
+
     // Default initial fields for this new register
     const newFields: RegisterField[] = [
       { id: `f_${code}_1`, registerId: code, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
@@ -417,8 +453,27 @@ class DataStore {
     if (idx === -1) return false;
 
     const reg = regs[idx];
+    const regKey = reg.id || reg.code;
+
     regs.splice(idx, 1);
     setItem(STORAGE_KEYS.REGISTERS, regs);
+
+    // Tombstone: cegah seed ulang dari INITIAL_REGISTERS dan cegah poll
+    // memasukkan register ini lagi dari Supabase.
+    addRegisterTombstone(regKey);
+    if (reg.code && reg.code !== regKey) addRegisterTombstone(reg.code);
+
+    // Kolom milik register ini ikut dihapus (lokal) supaya tidak yatim.
+    const allFields = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
+    const keptFields = allFields.filter((f) => f.registerId !== regKey);
+    if (keptFields.length !== allFields.length) {
+      setItem(STORAGE_KEYS.FIELDS, keptFields);
+    }
+
+    // Hapus di Supabase: tabel registers, tabel fields, dan cermin sys_reg_.
+    void deleteRegisterFromSupabase(regKey).then((ok) => {
+      if (!ok) console.warn('Hapus register remote belum berhasil, akan dicoba ulang:', regKey);
+    });
 
     this.addAuditLog(
       'DELETE',
@@ -459,16 +514,17 @@ class DataStore {
     const stored = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
     const storedIds = new Set(stored.map((f) => f.id));
     let hasNew = false;
-    const merged = [...stored];
+    const merged = stored.filter((f) => !isFieldDeleted(f.id));
 
     INITIAL_FIELDS.forEach((initF) => {
+      if (isFieldDeleted(initF.id)) return;
       if (!storedIds.has(initF.id)) {
         merged.push(initF);
         hasNew = true;
       }
     });
 
-    if (hasNew) {
+    if (hasNew || merged.length !== stored.length) {
       setItem(STORAGE_KEYS.FIELDS, merged);
     }
 
@@ -496,12 +552,16 @@ class DataStore {
     const newIds = new Set(normalized.map((f) => f.id));
     for (const oldF of oldRegFields) {
       if (!newIds.has(oldF.id)) {
+        addFieldTombstone(oldF.id);
         deleteFieldFromSupabase(oldF.id);
       }
     }
 
     const updated = [...otherFields, ...normalized];
     setItem(STORAGE_KEYS.FIELDS, updated);
+
+    // Kolom yang disimpan/dibuat ulang tidak lagi dianggap terhapus.
+    normalized.forEach((f) => clearMark(STORAGE_KEYS.DELETED_FIELDS, f.id));
 
     // Sync updated columns/fields to Supabase
     syncFieldsToSupabase(normalized);
@@ -578,6 +638,9 @@ class DataStore {
       return f;
     });
     setItem(STORAGE_KEYS.FIELDS, updated);
+
+    // Tombstone: kolom ini tidak boleh distub ulang dari INITIAL_FIELDS.
+    addFieldTombstone(fieldId);
 
     if (targetField) {
       syncFieldsToSupabase([targetField]);
@@ -1338,13 +1401,20 @@ class DataStore {
         if (sysRegs.length > 0) {
           const localRegs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
           const regMap = new Map<string, Register>();
-          localRegs.forEach((r) => regMap.set(r.id, r));
+          localRegs
+            .filter((r) => !isRegisterDeleted(r.id || r.code))
+            .forEach((r) => regMap.set(r.id, r));
 
           let regChanged = false;
           sysRegs.forEach((sr) => {
             const sysReg = sr.values as unknown as Register;
             if (sysReg && (sysReg.id || sysReg.code)) {
               const regId = sysReg.id || sysReg.code;
+              // Register ini sudah dihapus di perangkat ini -> hapus ulang di remote.
+              if (isRegisterDeleted(regId) || isRegisterDeleted(sysReg.code)) {
+                void deleteRegisterFromSupabase(regId);
+                return;
+              }
               const existing = regMap.get(regId) || regMap.get(sysReg.code);
               if (
                 !existing ||
@@ -1368,6 +1438,7 @@ class DataStore {
         // Reconcile system fields from records table
         if (sysFields.length > 0) {
           let currentFields = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
+          currentFields = currentFields.filter((f) => !isFieldDeleted(f.id));
           let fieldChanged = false;
 
           // Track which registerIds have been updated via master snapshot
@@ -1382,11 +1453,13 @@ class DataStore {
             const vals = sf.values as any;
             if (vals && vals._is_master_fields && vals.registerId && Array.isArray(vals.fieldsList)) {
               const regId = vals.registerId;
-              const remoteRegFields = (vals.fieldsList as RegisterField[]).map((f) => ({
-                ...f,
-                registerId: regId,
-                groupHeader: f.groupHeader ? f.groupHeader.trim() : undefined,
-              }));
+              const remoteRegFields = (vals.fieldsList as RegisterField[])
+                .filter((f) => !isFieldDeleted(f.id))
+                .map((f) => ({
+                  ...f,
+                  registerId: regId,
+                  groupHeader: f.groupHeader ? f.groupHeader.trim() : undefined,
+                }));
 
               handledRegIds.add(regId);
 
@@ -1410,6 +1483,12 @@ class DataStore {
             if (sf.id.startsWith('sys_regfields_')) return;
             const sysField = sf.values as unknown as RegisterField;
             if (sysField && sysField.id) {
+              // Kolom yang sudah dihapus di perangkat ini: jangan dimasukkan
+              // lagi, dan hapus ulang di remote.
+              if (isFieldDeleted(sysField.id)) {
+                void deleteFieldFromSupabase(sysField.id);
+                return;
+              }
               const regId = sysField.registerId || sysField.id.split('_')[1];
               if (regId && handledRegIds.has(regId)) return; // Skip if register was handled by master snapshot
 
@@ -1588,10 +1667,18 @@ class DataStore {
       if (remoteRegisters && Array.isArray(remoteRegisters) && remoteRegisters.length > 0) {
         const localRegs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
         const regMap = new Map<string, Register>();
-        localRegs.forEach((r) => regMap.set(r.id, r));
+        localRegs
+          .filter((r) => !isRegisterDeleted(r.id || r.code))
+          .forEach((r) => regMap.set(r.id, r));
 
         let regChanged = false;
         remoteRegisters.forEach((remReg) => {
+          // Register yang sudah dihapus lokal: jangan dihidupkan lagi,
+          // malah bersihkan di remote.
+          if (isRegisterDeleted(remReg.id) || isRegisterDeleted(remReg.code)) {
+            void deleteRegisterFromSupabase(remReg.id);
+            return;
+          }
           const existing = regMap.get(remReg.id) || regMap.get(remReg.code);
           if (
             !existing ||
@@ -1615,10 +1702,17 @@ class DataStore {
       if (remoteFields && Array.isArray(remoteFields) && remoteFields.length > 0) {
         const localFields = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
         const fieldMap = new Map<string, RegisterField>();
-        localFields.forEach((f) => fieldMap.set(f.id, f));
+        localFields
+          .filter((f) => !isFieldDeleted(f.id))
+          .forEach((f) => fieldMap.set(f.id, f));
 
         let fieldChanged = false;
         remoteFields.forEach((remField) => {
+          // Kolom yang sudah dihapus lokal tidak boleh kembali.
+          if (isFieldDeleted(remField.id)) {
+            void deleteFieldFromSupabase(remField.id);
+            return;
+          }
           const existing = fieldMap.get(remField.id);
           if (
             !existing ||
@@ -1719,6 +1813,11 @@ class DataStore {
         const regMap = new Map<string, Register>();
         localRegs.forEach((r) => regMap.set(r.id, r));
         remoteRegisters.forEach((remReg) => {
+          // Register yang sudah dihapus lokal jangan dihidupkan kembali.
+          if (isRegisterDeleted(remReg.id) || isRegisterDeleted(remReg.code)) {
+            void deleteRegisterFromSupabase(remReg.id);
+            return;
+          }
           const existing = regMap.get(remReg.id) || regMap.get(remReg.code);
           regMap.set(remReg.id, { ...existing, ...remReg });
         });
@@ -1738,6 +1837,11 @@ class DataStore {
         const fieldMap = new Map<string, RegisterField>();
         localFields.forEach((f) => fieldMap.set(f.id, f));
         remoteFields.forEach((remField) => {
+          // Kolom yang sudah dihapus lokal jangan dihidupkan kembali.
+          if (isFieldDeleted(remField.id)) {
+            void deleteFieldFromSupabase(remField.id);
+            return;
+          }
           const existing = fieldMap.get(remField.id);
           const normRemGroup = remField.groupHeader ? remField.groupHeader.trim() : undefined;
           fieldMap.set(remField.id, {

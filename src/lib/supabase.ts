@@ -439,10 +439,17 @@ export async function syncRegisterToSupabase(register: Register): Promise<boolea
       updated_at: new Date().toISOString(),
     };
 
-    // 1. Primary sync to 'registers' table
+    // 1. Primary sync to 'registers' table. Ini sumber kebenaran untuk CRUD
+    //    register, jadi kegagalannya harus terlihat oleh pemanggil.
+    let registersOk = true;
     try {
-      await client.from('registers').upsert(payload, { onConflict: 'id' });
+      const { error } = await client.from('registers').upsert(payload, { onConflict: 'id' });
+      if (error) {
+        registersOk = false;
+        console.warn('Supabase registers upsert warning:', error.message);
+      }
     } catch (err) {
+      registersOk = false;
       console.warn('Dedicated registers table sync note:', err);
     }
 
@@ -457,9 +464,41 @@ export async function syncRegisterToSupabase(register: Register): Promise<boolea
       updatedAt: new Date().toISOString(),
     });
 
-    return true;
+    return registersOk;
   } catch (err) {
     console.error('Failed to sync register to Supabase:', err);
+    return false;
+  }
+}
+
+// Helper: Delete a register (and its field rows) from Supabase
+export async function deleteRegisterFromSupabase(registerId: string): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+
+  try {
+    // Utamakan hapus baris di tabel registers; kalau tabelnya tidak ada,
+    // jangan sampai exception menggagalkan pembersihan jalur records.
+    try {
+      const { error } = await client.from('registers').delete().eq('id', registerId);
+      if (error) console.warn('Supabase register delete warning:', error.message);
+    } catch (err) {
+      console.warn('Dedicated registers table delete note:', err);
+    }
+
+    // Kolom milik register ini ikut dibuang agar tidak menjadi yatim.
+    try {
+      await client.from('fields').delete().eq('register_id', registerId);
+    } catch (err) {
+      console.warn('Dedicated fields table delete note:', err);
+    }
+
+    // Cermin di tabel records (jalur yang selalu ada).
+    await deleteRecordFromSupabase('sys_reg_' + registerId);
+
+    return true;
+  } catch (err) {
+    console.error('Failed to delete register from Supabase:', err);
     return false;
   }
 }
