@@ -55,13 +55,13 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({ isOpen, onClose })
     }
     saveCustomSupabaseCredentials(inputUrl, inputKey);
     setSyncing(true);
-    await store.initSupabaseSync();
+    await store.refreshAll();
     setSyncing(false);
 
     // Test if tables exist
     const testFetch = await fetchRecordsFromSupabase();
     if (testFetch === null) {
-      setSyncMsg('⚠️ PERHATIAN: URL & Key tersimpan, TAPI tabel "records" belum dibuat di Supabase! Mohon jalankan Skema SQL di Langkah #2 pada SQL Editor Supabase.');
+      setSyncMsg('⚠️ PERHATIAN: URL & Key tersimpan, TAPI tabel "records" belum dibuat di Supabase! Jalankan skrip SQL pada menu Database & SQL.');
     } else {
       setSyncMsg('✓ Berhasil menyimpan kredensial dan menyingkronkan database Supabase!');
       setTimeout(() => setSyncMsg(''), 5000);
@@ -71,12 +71,12 @@ export const SupabaseModal: React.FC<SupabaseModalProps> = ({ isOpen, onClose })
   const handleForceSync = async () => {
     setSyncing(true);
     setSyncMsg('');
-    await store.initSupabaseSync();
+    await store.refreshAll();
     setSyncing(false);
 
     const testFetch = await fetchRecordsFromSupabase();
     if (testFetch === null) {
-      setSyncMsg('⚠️ PERHATIAN: Tabel "records" belum ditemukan di Supabase! Mohon salin & jalankan Skema SQL di Langkah #2 pada SQL Editor Supabase Anda.');
+      setSyncMsg('⚠️ PERHATIAN: Tabel "records" belum ditemukan di Supabase! Jalankan skrip SQL pada menu Database & SQL.');
     } else {
       setSyncMsg('✓ Berhasil melakukan sinkronisasi ulang data dengan database Supabase!');
       setTimeout(() => setSyncMsg(''), 4000);

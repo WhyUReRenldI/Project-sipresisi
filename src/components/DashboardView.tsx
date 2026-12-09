@@ -50,7 +50,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="relative z-10 max-w-3xl space-y-3">
           <div className="inline-flex items-center gap-2 rounded bg-blue-500/20 px-2.5 py-1 text-[11px] font-bold text-blue-400 border border-blue-500/30 font-mono">
             <Sparkles className="h-3.5 w-3.5 text-blue-400" />
-            <span>SYSTEM ENGINE POC v1.0 • 37 REGISTERS INTEGRATED</span>
+            <span>SYSTEM ENGINE v2.5 • {registers.length} REGISTER TERSINKRON SUPABASE</span>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
             Technical Data Register & Dynamic Extraction System
@@ -89,8 +89,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="text-[10px] font-bold text-blue-600 uppercase tracking-wider">
               REGISTER TERDAFTAR
             </div>
-            <div className="text-xl font-bold text-[#1a1c1e] font-mono">37 Registers</div>
-            <div className="text-[10px] text-gray-500 font-medium">19 Primary + 18 Extra</div>
+            <div className="text-xl font-bold text-[#1a1c1e] font-mono">{registers.length} Registers</div>
+            <div className="text-[10px] text-gray-500 font-medium">
+              {bRegisters.length} Primary + {rRegisters.length} Extra
+            </div>
           </div>
         </div>
 
@@ -103,7 +105,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               TOTAL RECORD DATA
             </div>
             <div className="text-xl font-bold text-[#1a1c1e] font-mono">{totalRecordsCount} Entries</div>
-            <div className="text-[10px] text-gray-500 font-medium">Local Database Storage</div>
+            <div className="text-[10px] text-gray-500 font-medium">Tersimpan di Supabase</div>
           </div>
         </div>
 
@@ -214,7 +216,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div>
             <h2 className="text-sm font-bold text-[#1a1c1e] uppercase tracking-wider flex items-center gap-2">
               <FolderPlus className="h-4 w-4 text-emerald-600" />
-              <span>Register Tambahan (R20 – R37 • 18 Registers)</span>
+              <span>Register Tambahan (R20 – R37 • {rRegisters.length} Registers)</span>
             </h2>
             <p className="text-xs text-gray-500 font-medium mt-0.5">
               Daftar register tambahan sektor spesifik R20 hingga R37.
@@ -273,16 +275,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="flex items-center gap-2 text-blue-900">
           <CheckCircle2 className="h-5 w-5 text-blue-600" />
           <h2 className="text-xs font-bold uppercase tracking-wider font-mono">
-            VERIFICATION GUIDE: DYNAMIC REKAP POC
+            PANDUAN VERIFIKASI: REGISTER & REKAP DINAMIS
           </h2>
         </div>
         <p className="text-xs text-gray-700 leading-relaxed font-medium">
-          Pengujian fleksibilitas skema Rekapitulasi tanpa merubah hardcode program:
+          Pengujian fleksibilitas skema register dan rekapitulasi tanpa mengubah kode program:
         </p>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
           <div className="bg-white p-3 rounded-lg border border-blue-100 space-y-1">
             <span className="font-bold text-blue-800 font-mono text-[11px]">1. B1 - B19 & R20 - R37 Access</span>
-            <p className="text-gray-600 text-[11px]">Gunakan dropdown toggle untuk membuka akses kilat 37 register di dashboard.</p>
+            <p className="text-gray-600 text-[11px]">Gunakan dropdown toggle untuk membuka akses kilat {registers.length} register di dashboard.</p>
           </div>
           <div className="bg-white p-3 rounded-lg border border-blue-100 space-y-1">
             <span className="font-bold text-blue-800 font-mono text-[11px]">2. Auto Sequencing</span>

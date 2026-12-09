@@ -12,6 +12,7 @@
 -- ============================================================================
 
 -- 0. Ekstensi (dipakai untuk hash password & UUID di masa depan)
+create schema if not exists extensions;
 create extension if not exists pgcrypto with schema extensions;
 
 -- 1. Helper updated_at -------------------------------------------------------
@@ -87,7 +88,7 @@ alter table public.fields add column if not exists created_at timestamptz not nu
 alter table public.fields add column if not exists updated_at timestamptz not null default now();
 
 create index if not exists fields_register_idx on public.fields (register_id, display_order);
-create unique index if not exists fields_register_key_idx on public.fields (register_id, field_key);
+create index if not exists fields_register_key_idx on public.fields (register_id, field_key);
 
 -- 5. TABEL: records (SELURUH data entri CRUD register) -----------------------
 create table if not exists public.records (
@@ -214,6 +215,89 @@ create policy "app_anon_all_rekap_configs" on public.rekap_configs
 grant usage on schema public to anon, authenticated;
 grant select, insert, update, delete on all tables in schema public to anon, authenticated;
 
+-- 10b. Keamanan akun ---------------------------------------------------------
+-- Password TIDAK disimpan plaintext dan TIDAK bisa dibaca anon key.
+alter table public.users add column if not exists password_hash text;
+
+-- Backfill hash dari kolom password lama (plaintext) bila masih ada.
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+     where table_schema = 'public' and table_name = 'users' and column_name = 'password'
+  ) then
+    execute $sql$
+      update public.users
+         set password_hash = extensions.crypt(password, extensions.gen_salt('bf'))
+       where password_hash is null and password is not null and length(password) > 0
+    $sql$;
+  end if;
+end
+$$;
+
+-- Login diverifikasi di server; klien tidak pernah menerima hash/password.
+create or replace function public.app_login(p_login text, p_password text)
+returns jsonb
+language sql
+stable
+security definer
+set search_path = public, extensions
+as $$
+  select jsonb_build_object(
+           'id', u.id,
+           'name', u.name,
+           'email', u.email,
+           'role', u.role,
+           'nrp', u.nrp,
+           'department', u.department,
+           'avatar', u.avatar
+         )
+    from public.users u
+   where lower(u.email) = lower(trim(p_login))
+     and u.password_hash is not null
+     and u.password_hash = extensions.crypt(p_password, u.password_hash)
+   limit 1;
+$$;
+
+grant execute on function public.app_login(text, text) to anon, authenticated;
+
+-- Ganti / set password (hash dibuat di server). Dipakai saat admin membuat
+-- akun baru atau mengganti password dari menu User Management.
+create or replace function public.app_set_password(p_user_id text, p_new_password text)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, extensions
+as $$
+begin
+  if p_new_password is null or length(p_new_password) < 3 then
+    return false;
+  end if;
+  update public.users
+     set password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf')),
+         updated_at = now()
+   where id = p_user_id;
+  return found;
+end;
+$$;
+
+grant execute on function public.app_set_password(text, text) to anon, authenticated;
+
+-- Kolom rahasia dicabut dari anon/authenticated: hash tidak bisa dibaca,
+-- dan password tidak bisa diubah lewat REST biasa (harus lewat RPC di atas).
+revoke select on public.users from anon, authenticated;
+revoke insert, update on public.users from anon, authenticated;
+grant select (id, name, email, role, nrp, department, avatar, created_at, updated_at)
+  on public.users to anon, authenticated;
+grant insert (id, name, email, role, nrp, department, avatar)
+  on public.users to anon, authenticated;
+grant update (name, email, role, nrp, department, avatar)
+  on public.users to anon, authenticated;
+grant delete on public.users to anon, authenticated;
+
+-- Hapus kolom password lama (plaintext) setelah hash terisi.
+alter table public.users drop column if exists password;
+
 -- 11. Statistik database (dipakai halaman "Database & SQL") -----------------
 create or replace view public.v_database_stats
 with (security_invoker = true) as
@@ -223,7 +307,9 @@ select 'registers',  count(*) from public.registers
 union all
 select 'fields',     count(*) from public.fields
 union all
-select 'records',    count(*) from public.records where deleted_at is null
+select 'records',    count(*) from public.records
+ where deleted_at is null
+   and register_id not in ('_sys_registers', '_sys_fields')
 union all
 select 'audit_logs', count(*) from public.audit_logs
 union all
@@ -258,7 +344,8 @@ as $$
     'fields',        to_regclass('public.fields')        is not null,
     'records',       to_regclass('public.records')       is not null,
     'audit_logs',    to_regclass('public.audit_logs')    is not null,
-    'rekap_configs', to_regclass('public.rekap_configs') is not null
+    'rekap_configs', to_regclass('public.rekap_configs') is not null,
+    'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null
   );
 $$;
 

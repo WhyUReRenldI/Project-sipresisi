@@ -360,10 +360,10 @@ export const RegisterColumnConfigView: React.FC = () => {
     store.saveFieldsForRegister(selectedRegCode, fields);
     setHasChanges(false);
 
-    const res = await store.saveCurrentDataAsInitialPreset();
+    const res = await store.pushAllToSupabase();
     setSavePresetLoading(false);
     if (res.success) {
-      setSavedSuccessMsg(`✅ BERHASIL! Struktur kolom saat ini telah dikunci ke Kode Sumber Default (initialData.ts). Saat Anda menekan Publish, tampilan inilah yang akan digunakan di semua perangkat!`);
+      setSavedSuccessMsg(`✅ ${res.message}`);
       setTimeout(() => setSavedSuccessMsg(null), 7000);
     } else {
       setFormErrorMsg(res.message);
@@ -773,10 +773,10 @@ export const RegisterColumnConfigView: React.FC = () => {
                   onClick={handleSavePresetToSourceCode}
                   disabled={savePresetLoading}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md transition font-mono cursor-pointer disabled:opacity-50 shrink-0"
-                  title="Kunci seluruh susunan kolom saat ini ke file initialData.ts agar otomatis muncul saat di-Publish"
+                  title="Kirim seluruh katalog kolom & data ke database Supabase"
                 >
                   <Sparkles className="h-4 w-4 text-slate-900" />
-                  <span>{savePresetLoading ? 'Menyimpan...' : 'Kunci Default Publish'}</span>
+                  <span>{savePresetLoading ? 'Mengirim...' : 'Kirim ke Supabase'}</span>
                 </button>
               </div>
             </div>

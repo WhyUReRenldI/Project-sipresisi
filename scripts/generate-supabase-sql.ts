@@ -7,7 +7,7 @@
  * Jalankan ulang setiap kali katalog bawaan berubah:
  *   npm run db:sql
  */
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -43,22 +43,28 @@ lines.push('-- Berisi HANYA katalog struktural + akun admin awal:');
 lines.push(`--   ${INITIAL_REGISTERS.length} register, ${INITIAL_FIELDS.length} kolom, ${INITIAL_REKAP_CONFIGS.length} kolom rekap, ${INITIAL_USERS.length} akun.`);
 lines.push('-- Tidak ada data entri register yang di-seed. Aman dijalankan berulang');
 lines.push('-- (on conflict do nothing) sehingga tidak menimpa data yang sudah ada.');
+lines.push('--');
+lines.push('-- PENTING: akun admin awal memakai password default. Segera ganti lewat');
+lines.push("-- menu User Management, atau langsung:");
+lines.push("--   select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');");
 lines.push('-- ============================================================================');
 lines.push('');
 
 // --- Users -----------------------------------------------------------------
 lines.push('-- 1. Akun awal -------------------------------------------------------------');
 for (const part of chunk(INITIAL_USERS, 20)) {
-  lines.push('insert into public.users (id, name, email, role, nrp, department, password) values');
+  lines.push(
+    'insert into public.users (id, name, email, role, nrp, department, password_hash) values'
+  );
   lines.push(
     part
       .map(
         (u) =>
-          `  (${s(u.id)}, ${s(u.name)}, ${s(u.email)}, ${s(u.role)}, ${s(u.nrp)}, ${s(u.department)}, ${s(u.password)})`
+          `  (${s(u.id)}, ${s(u.name)}, ${s(u.email)}, ${s(u.role)}, ${s(u.nrp)}, ${s(u.department)}, extensions.crypt(${s(u.password ?? '')}, extensions.gen_salt('bf')))`
       )
       .join(',\n')
   );
-  lines.push('on conflict (id) do nothing;');
+  lines.push('on conflict do nothing;');
   lines.push('');
 }
 
@@ -76,7 +82,7 @@ for (const part of chunk(INITIAL_REGISTERS, 25)) {
       )
       .join(',\n')
   );
-  lines.push('on conflict (id) do nothing;');
+  lines.push('on conflict do nothing;');
   lines.push('');
 }
 
@@ -94,7 +100,7 @@ for (const part of chunk(INITIAL_FIELDS, 25)) {
       )
       .join(',\n')
   );
-  lines.push('on conflict (id) do nothing;');
+  lines.push('on conflict do nothing;');
   lines.push('');
 }
 
@@ -112,7 +118,7 @@ for (const part of chunk(INITIAL_REKAP_CONFIGS, 25)) {
       )
       .join(',\n')
   );
-  lines.push('on conflict (id) do nothing;');
+  lines.push('on conflict do nothing;');
   lines.push('');
 }
 
@@ -122,8 +128,29 @@ lines.push('');
 mkdirSync(dirname(outPath), { recursive: true });
 writeFileSync(outPath, lines.join('\n'), 'utf-8');
 
+// Salinan sebagai modul TS: aplikasi (Vite) dan skrip verifikasi (Node)
+// memakai sumber yang sama tanpa bergantung pada import ?raw milik Vite.
+const schemaPath = resolve(here, '../supabase/sql/01_schema.sql');
+const schemaText = readFileSync(schemaPath, 'utf-8');
+const seedText = readFileSync(outPath, 'utf-8');
+const modulePath = resolve(here, '../src/lib/sqlText.ts');
+writeFileSync(
+  modulePath,
+  [
+    '// GENERATED FILE — jangan edit manual. Sumber: supabase/sql/*.sql',
+    '// Regenerate: npm run db:sql',
+    `export const SUPABASE_SQL_SCHEMA: string = ${JSON.stringify(schemaText)};`,
+    '',
+    `export const SUPABASE_SQL_SEED: string = ${JSON.stringify(seedText)};`,
+    '',
+    'export const SUPABASE_SQL_ALL: string = `${SUPABASE_SQL_SCHEMA}\\n\\n${SUPABASE_SQL_SEED}`;',
+    '',
+  ].join('\n'),
+  'utf-8'
+);
+
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
-  `✓ ${outPath}\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
+  `✓ ${outPath} + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
     `${INITIAL_REKAP_CONFIGS.length} rekap configs, ${INITIAL_USERS.length} users — ${(bytes / 1024).toFixed(1)} KB`
 );

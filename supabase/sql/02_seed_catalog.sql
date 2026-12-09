@@ -8,12 +8,16 @@
 --   38 register, 315 kolom, 5 kolom rekap, 1 akun.
 -- Tidak ada data entri register yang di-seed. Aman dijalankan berulang
 -- (on conflict do nothing) sehingga tidak menimpa data yang sudah ada.
+--
+-- PENTING: akun admin awal memakai password default. Segera ganti lewat
+-- menu User Management, atau langsung:
+--   select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');
 -- ============================================================================
 
 -- 1. Akun awal -------------------------------------------------------------
-insert into public.users (id, name, email, role, nrp, department, password) values
-  ('u_admin1', 'Administrator Utama Reskrim', 'admin1', 'ADMIN', '80010001', 'Mabes / Bag Binopsnal Ditreskrimum', 'admin')
-on conflict (id) do nothing;
+insert into public.users (id, name, email, role, nrp, department, password_hash) values
+  ('u_admin1', 'Administrator Utama Reskrim', 'admin1', 'ADMIN', '80010001', 'Mabes / Bag Binopsnal Ditreskrimum', extensions.crypt('admin', extensions.gen_salt('bf')))
+on conflict do nothing;
 
 -- 2. Katalog register ------------------------------------------------------
 insert into public.registers (id, code, name, category, description, display_order, is_active) values
@@ -42,7 +46,7 @@ insert into public.registers (id, code, name, category, description, display_ord
   ('R23', 'R23', 'Register Nota Dinas Intern', 'Register Tambahan', null, 23, true),
   ('R24', 'R24', 'Register Surat Limpah Keluar', 'Register Tambahan', null, 24, true),
   ('R25', 'R25', 'Register Penetapan Status Tersangka', 'Register Tambahan', null, 25, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.registers (id, code, name, category, description, display_order, is_active) values
   ('R26', 'R26', 'Register Surat Keterangan (SKET)', 'Register Tambahan', null, 26, true),
@@ -58,7 +62,7 @@ insert into public.registers (id, code, name, category, description, display_ord
   ('R36', 'R36', 'Register Surat Masuk Instansi Lain', 'Register Tambahan', null, 36, true),
   ('R37', 'R37', 'Register Surat Masuk Interen / Mako', 'Register Tambahan', null, 37, true),
   ('R38', 'R38', 'Register SP2HP LANJUTAN', 'Register Tambahan', null, 38, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 -- 3. Katalog kolom per register -------------------------------------------
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
@@ -87,7 +91,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_b4_3', 'B4', null, null, 'dasar_panggilan', 'DASAR PANGGILAN/ PERINTAH MEMBAWA', 'text', null, 3, true, true, true, true),
   ('f_b4_4', 'B4', null, null, 'tgl_jam_menghadap', 'TANGGAL DAN JAM MENGHADAP', 'text', null, 4, false, true, true, true),
   ('f_b4_5', 'B4', null, null, 'nama', 'NAMA, ALAMAT & PEKERJAAN ORANG YANG DIPANGGIL', 'text', null, 5, true, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_b4_6', 'B4', null, null, 'keperluan', 'SEBAGAI: SAKSI/TERSANGKA', 'text', null, 6, false, true, true, true),
@@ -115,7 +119,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_b2_12', 'B2', null, null, 'pasal', 'TINDAKAN PIDANA & PASAL YANG DIPERSANGKAKAN', 'text', null, 5, false, true, true, true),
   ('f_b2_13a', 'B2', null, 'TANGGAL', 'tgl_masuk', 'MASUK', 'date', null, 6, false, true, true, true),
   ('f_b2_13b', 'B2', null, 'TANGGAL', 'tgl_keluar', 'KELUAR', 'date', null, 7, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_b2_14', 'B2', null, null, 'rumus_sidik_jari', 'RUMUS SIDIK JARI', 'text', null, 8, false, true, true, true),
@@ -143,7 +147,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_B10_3', 'B10', null, null, 'tanggal', 'NOMOR & TANGGAL LAPORAN POLISI', 'date', null, 3, true, true, true, true),
   ('f_B10_4', 'B10', null, null, 'nama_pihak', 'URAIAN SINGKAT PERISTIWA DAN PASAL YANG DILANGGAR', 'text', null, 4, false, true, true, true),
   ('f_B10_5', 'B10', null, 'NAMA, TGL LAHIR/UMUR, PEKERJAAN DAN ALAMAT', 'hal_perihal', 'KOBAN/SAKSI', 'text', null, 5, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_B10_1786612644365', 'B10', null, 'NAMA, TGL LAHIR/UMUR, PEKERJAAN DAN ALAMAT', 'tersangka', 'TERSANGKA', 'text', null, 6, false, true, true, true),
@@ -171,7 +175,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_b13_5', 'B13', null, 'PENGIRIMAN BARANG BUKTI', 'penyimpanan_lokasi', 'TANGGAL', 'date', null, 6, false, true, true, true),
   ('f_b13_6', 'B13', null, 'PENGIRIMAN BARANG BUKTI', 'status_bb', 'KEPADA SIAPA', 'text', '["Di Simpan","Dikembalikan","Pemusnahan","Dilimpahkan"]'::jsonb, 7, false, true, true, true),
   ('f_B13_1786612989101', 'B13', null, 'PENGIRIMAN BARANG BUKTI', 'oleh_siapa', 'OLEH SIAPA', 'text', null, 8, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_B13_1786613064173', 'B13', null, 'PENITIPAN / PENYIMPANAN', 'tanggal', 'TANGGAL', 'date', null, 9, false, true, true, true),
@@ -199,7 +203,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_B16_2', 'B16', null, null, 'no_surat', 'TANGGAL SURAT PERMINTAAN', 'date', null, 2, true, true, true, true),
   ('f_B16_3', 'B16', null, null, 'tanggal', 'IDENTITAS KORBAN', 'date', null, 3, true, true, true, true),
   ('f_B16_4', 'B16', null, null, 'nama_pihak', 'NO DAN TANGGAL', 'text', null, 4, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_B16_5', 'B16', null, null, 'hal_perihal', 'URAIAN SINGKAT KEJADIAN', 'text', null, 5, false, true, true, true),
@@ -227,7 +231,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_B19_4', 'B19', null, null, 'nama_pihak', 'TERLAPOR / TERSANGKA', 'text', null, 4, false, true, true, true),
   ('f_B19_5', 'B19', null, null, 'hal_perihal', 'PARA PIHAK YANG TERKAIT', 'text', null, 5, false, true, true, true),
   ('f_B19_1786613743517', 'B19', null, null, 'surat_perintah_lidik_sidik', 'SURAT PERINTAH LIDIK / SIDIK', 'text', null, 6, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_B19_1786613754325', 'B19', null, null, 'spdp', 'SPDP', 'text', null, 7, false, true, true, true),
@@ -255,7 +259,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_R22_1786614191613', 'R22', null, null, 'keperluan', 'KEPERLUAN', 'text', null, 6, false, true, true, true),
   ('f_R22_1786614198037', 'R22', null, null, 'lamanya_bertugas', 'LAMANYA BERTUGAS', 'text', null, 7, false, true, true, true),
   ('f_R22_6', 'R22', null, null, 'keterangan', 'Keterangan', 'textarea', null, 8, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_R23_1', 'R23', null, null, 'no_urut', 'No. Urut', 'text', null, 1, true, true, true, true),
@@ -283,7 +287,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_R26_3', 'R26', null, null, 'tanggal', 'Tanggal', 'date', null, 2, true, true, true, true),
   ('f_R26_2', 'R26', null, null, 'no_surat', 'NO. SURAT ', 'text', null, 3, true, true, true, true),
   ('f_R26_4', 'R26', null, null, 'nama_pihak', 'URAIAN', 'text', null, 4, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_R26_5', 'R26', null, null, 'hal_perihal', 'TEMPAT', 'text', null, 5, false, true, true, true),
@@ -311,7 +315,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_R29_4', 'R29', null, null, 'nama_pihak', 'ISI SURAT', 'text', null, 4, false, true, true, true),
   ('f_R29_5', 'R29', null, null, 'hal_perihal', 'KEPADA', 'text', null, 5, false, true, true, true),
   ('f_R29_6', 'R29', null, null, 'keterangan', 'PENYIDIK/UNIT', 'text', null, 6, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_R30_1', 'R30', null, null, 'no_urut', 'No. Urut', 'text', null, 1, true, true, true, true),
@@ -339,7 +343,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_B6_1786610534371', 'B6', null, 'DASAR PENGGELEDAHAN', 'nomor_laporan_polisi', 'NOMOR LAPORAN POLISI', 'text', null, 7, false, true, true, true),
   ('f_B6_1786610547819', 'B6', null, 'DASAR PENGGELEDAHAN', 'nomor_surat_penetapan_izin_penggeledahan', 'NOMOR SURAT PENETAPAN IZIN PENGGELEDAHAN', 'text', null, 8, false, true, true, true),
   ('f_B6_6', 'B6', null, null, 'keterangan', 'Keterangan', 'textarea', null, 9, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_R32_1', 'R32', null, null, 'no_urut', 'No. Urut', 'text', null, 1, true, true, true, true),
@@ -367,7 +371,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_R34_1786779093239', 'R34', null, null, 'kepada', 'KEPADA', 'text', null, 7, false, true, true, true),
   ('f_R34_6', 'R34', null, null, 'keterangan', 'PENYIDIK/UNIT', 'text', null, 8, false, true, true, true),
   ('f_R35_1', 'R35', null, null, 'no_urut', 'No. Urut', 'text', null, 1, true, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_R35_3', 'R35', null, null, 'tanggal', 'Tanggal', 'date', null, 2, true, true, true, true),
@@ -395,7 +399,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_b2_3', 'B2', null, null, 'nama_tahanan', 'NAMA & IDENTITAS TAHANAN', 'text', null, 3, true, true, true, true),
   ('f_b2_4', 'B2', null, null, 'umur_jk', 'UMUR / JENIS KELAMIN', 'text', null, 4, false, true, true, true),
   ('f_b2_5', 'B2', null, null, 'pekerjaan_alamat', 'PEKERJAAN & ALAMAT', 'text', null, 5, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 insert into public.fields (id, register_id, parent_field_id, group_header, field_key, field_label, field_type, options, display_order, is_required, is_searchable, is_rekap_source, is_active) values
   ('f_b2_7', 'B2', null, null, 'tgl_penahanan', 'TANGGAL PENAHANAN', 'text', null, 7, false, true, true, true),
@@ -413,7 +417,7 @@ insert into public.fields (id, register_id, parent_field_id, group_header, field
   ('f_R38_4', 'R38', null, null, 'nama_subjek', 'NO DAN TANGGAL', 'text', null, 4, true, true, true, true),
   ('f_R38_1787038964506', 'R38', null, null, 'uraian_singkat_kejadian', 'URAIAN SINGKAT KEJADIAN', 'text', null, 5, false, true, true, true),
   ('f_R38_5', 'R38', null, null, 'keterangan', 'KETERANGAN', 'textarea', null, 6, false, true, true, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 -- 4. Konfigurasi kolom rekapitulasi ---------------------------------------
 insert into public.rekap_configs (id, label, source_register_id, source_field_key, display_order, is_active) values
@@ -422,6 +426,6 @@ insert into public.rekap_configs (id, label, source_register_id, source_field_ke
   ('rk_col_1786779479416', 'b3 - tes', 'B3', 'no_spdp', 3, true),
   ('rk_col_1786713238185', 'B4 -  DASAT PANGGILAN', 'B4', 'dasar_panggilan', 4, true),
   ('rk_col_1786713255240', 'B6 - SURAT', 'B6', 'tanggal', 5, true)
-on conflict (id) do nothing;
+on conflict do nothing;
 
 -- Selesai. Database siap dipakai aplikasi.

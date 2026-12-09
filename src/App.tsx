@@ -12,6 +12,7 @@ import { UserManagementView } from './components/UserManagementView';
 import { ImportExportModal } from './components/ImportExportModal';
 import { LoginFormView } from './components/LoginFormView';
 import { RegisterColumnConfigView } from './components/RegisterColumnConfigView';
+import { DatabaseView } from './components/DatabaseView';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => store.getCurrentUser());
@@ -144,6 +145,16 @@ export default function App() {
             {activeView === 'audit' && <AuditLogView />}
 
             {activeView === 'users' && <UserManagementView />}
+
+            {activeView === 'database' && (
+              currentUser?.role === 'ADMIN' ? (
+                <DatabaseView />
+              ) : (
+                <div className="p-8 text-center bg-white rounded-xl border border-red-200 text-red-600 font-bold max-w-lg mx-auto my-12 shadow-xs">
+                  🚫 Akses Ditolak: Halaman Database & SQL hanya untuk Admin Utama.
+                </div>
+              )
+            )}
 
             {activeView === 'import_export' && <ImportExportModal />}
           </main>

@@ -83,7 +83,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 {t('app.title')}
               </h1>
               <span className="hidden rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white sm:inline-block font-mono shadow-xs">
-                37 REGISTER
+                 {store.getRegisters().length} REGISTER
               </span>
             </div>
             <p className="text-[9px] sm:text-[10px] text-gray-500 font-mono truncate max-w-[160px] sm:max-w-none">
@@ -135,11 +135,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
                 : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
             }`}
-            title="Pengaturan Database Supabase (CRUD Auto Sync)"
+            title="Koneksi & status database Supabase"
           >
             <Database className={`h-3.5 w-3.5 ${isSupabaseActive ? 'text-emerald-600' : 'text-slate-500'}`} />
             <span className="hidden sm:inline">
-              Supabase: {isSupabaseActive ? 'ACTIVE' : 'SETUP'}
+              Supabase: {isSupabaseActive ? 'TERHUBUNG' : 'BELUM'}
             </span>
           </button>
 
@@ -195,7 +195,9 @@ export const Navbar: React.FC<NavbarProps> = ({
               </div>
             </div>
             <p className="text-xs text-slate-700 leading-relaxed bg-red-50 p-3 rounded-xl border border-red-100 font-medium">
-              Apakah Anda yakin ingin mengembalikan seluruh data register, kolom, dan akun ke status setel ulang awal? Tindakan ini akan menghapus entri lokal sementara.
+              Tindakan ini hanya menghapus <strong>cache lokal di browser ini</strong> (register,
+              kolom, data, rekap, dan audit yang tersimpan sementara). Data di Supabase{' '}
+              <strong>tidak dihapus</strong>; aplikasi akan menariknya kembali setelah reload.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
