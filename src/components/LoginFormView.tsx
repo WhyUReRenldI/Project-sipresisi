@@ -60,32 +60,28 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
       {/* Top Bar Header */}
       <div className="w-full bg-[#14171d] border-b border-slate-800/80 px-4 py-3 flex items-center justify-between">
         <div className="flex items-center gap-3.5">
-          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-900 shadow-md border border-slate-700">
+          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white shadow-md border border-slate-600 ring-1 ring-white/10">
             <img
-              src="/app_logo.jpg?v=data_v2"
-              alt="Logo SI-PRESISI"
+              src="/app_logo.png?v=sibinops"
+              alt="Logo Polri — SISBINOPS"
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain p-0.5"
               onError={(e) => {
-                const target = e.target as HTMLImageElement;
-                if (!target.dataset.triedFallback) {
-                  target.dataset.triedFallback = 'true';
-                  target.src = '/app_logo.png?v=data_v2';
-                }
+                (e.target as HTMLImageElement).src = '/logo_polri.png?v=sibinops';
               }}
             />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-black tracking-wider text-white uppercase font-mono">
-                SI-PRESISI RESKRIM 37
+                SISBINOPS
               </h1>
               <span className="hidden sm:inline-block bg-amber-500/20 text-amber-300 font-extrabold text-[10px] font-mono px-2 py-0.5 rounded border border-amber-500/30">
                 POLRI DIGITAL PORTAL
               </span>
             </div>
             <p className="text-[11px] text-blue-400 font-bold font-mono tracking-tight">
-              SISTEM INFORMASI REGISTER & REKAPITULASI 37 PERKARA RESKRIM POLRI
+              SISTEM INFORMASI PEMBINAAN OPERASI • REGISTER & REKAPITULASI 37 PERKARA RESKRIM POLRI
             </p>
           </div>
         </div>

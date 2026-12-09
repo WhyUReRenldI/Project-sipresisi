@@ -1,9 +1,9 @@
--- SI-PRESISI RESKRIM 37 — INSTALASI LENGKAP (skema + katalog awal)
+-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — INSTALASI LENGKAP (skema + katalog awal)
 -- Tempel seluruh file ini di Supabase Dashboard → SQL Editor → Run.
 -- Idempotent: aman dijalankan ulang.
 
 -- ============================================================================
--- SI-PRESISI RESKRIM 37 — SKEMA DATABASE SUPABASE (POSTGRES)
+-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — SKEMA DATABASE SUPABASE (POSTGRES)
 -- ----------------------------------------------------------------------------
 -- Cara pakai:
 --   1. Buka Supabase Dashboard → SQL Editor → New query.
@@ -399,7 +399,7 @@ grant execute on function public.app_db_status() to anon, authenticated;
 
 
 -- ============================================================================
--- SI-PRESISI RESKRIM 37 — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)
+-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)
 -- ----------------------------------------------------------------------------
 -- Sumber   : src/data/initialData.ts
 -- Regenerate: npm run db:sql

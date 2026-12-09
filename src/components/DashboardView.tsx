@@ -53,7 +53,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>{registers.length} REGISTER AKTIF • DATA TERPUSAT</span>
           </div>
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Sistem Register Data & Rekapitulasi Perkara
+            SISBINOPS — Sistem Register Data & Rekapitulasi Perkara
           </h1>
           <p className="text-xs text-gray-300 leading-relaxed font-normal">
             Kelola data register B1–B19 dan {rRegisters.length} register tambahan dalam satu tempat.

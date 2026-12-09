@@ -185,7 +185,7 @@ export const exportToPDF = ({
         { align: 'right' }
       );
       doc.text(
-        `Dokumen ini dicetak otomatis dari Sistem Informasi Registrasi Terpadu`,
+        `Dokumen ini dicetak otomatis dari SISBINOPS — Sistem Informasi Pembinaan Operasi`,
         14,
         pageHeight - 10
       );

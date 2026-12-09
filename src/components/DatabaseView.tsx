@@ -89,7 +89,7 @@ export const DatabaseView: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = tab === 'schema' ? '01_schema.sql' : tab === 'seed' ? '02_seed_catalog.sql' : 'sipresisi_supabase.sql';
+    a.download = tab === 'schema' ? '01_schema.sql' : tab === 'seed' ? '02_seed_catalog.sql' : 'sisbinops_supabase.sql';
     document.body.appendChild(a);
     a.click();
     a.remove();

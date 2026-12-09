@@ -1,5 +1,5 @@
 -- ============================================================================
--- SI-PRESISI RESKRIM 37 — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)
+-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)
 -- ----------------------------------------------------------------------------
 -- Sumber   : src/data/initialData.ts
 -- Regenerate: npm run db:sql

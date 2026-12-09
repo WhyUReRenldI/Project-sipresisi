@@ -58,18 +58,14 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          <div className="relative flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-900 shadow-xs border border-slate-700">
+          <div className="relative flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white shadow-xs border border-gray-200 ring-1 ring-black/5">
             <img
-              src="/app_logo.jpg?v=data_v2"
-              alt="Logo Konsep Data Register"
+              src="/app_logo.png?v=sibinops"
+              alt="Logo Polri — SISBINOPS"
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain p-0.5"
               onError={(e) => {
-                const target = e.target as HTMLImageElement;
-                if (!target.dataset.triedFallback) {
-                  target.dataset.triedFallback = 'true';
-                  target.src = '/app_logo.png?v=data_v2';
-                }
+                (e.target as HTMLImageElement).src = '/logo_polri.png?v=sibinops';
               }}
             />
           </div>

@@ -1,5 +1,5 @@
 -- ============================================================================
--- SI-PRESISI RESKRIM 37 — SKEMA DATABASE SUPABASE (POSTGRES)
+-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — SKEMA DATABASE SUPABASE (POSTGRES)
 -- ----------------------------------------------------------------------------
 -- Cara pakai:
 --   1. Buka Supabase Dashboard → SQL Editor → New query.

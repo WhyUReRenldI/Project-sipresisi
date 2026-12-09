@@ -24,8 +24,8 @@ export function setLanguage(lang: Language): void {
 export const translations: Record<Language, Record<string, string>> = {
   id: {
     // Navbar & Header
-    'app.title': 'SI-PRESISI RESKRIM 37',
-    'app.subtitle': 'Sistem Informasi Register & Rekapitulasi Digital • Polri',
+    'app.title': 'SISBINOPS',
+    'app.subtitle': 'Sistem Informasi Pembinaan Operasi • Register & Rekapitulasi Digital Polri',
     'app.logout': 'Keluar',
     'app.role.admin': 'ADMINISTRATOR',
     'app.role.user': 'OPERATOR USER',
@@ -95,8 +95,8 @@ export const translations: Record<Language, Record<string, string>> = {
   },
   en: {
     // Navbar & Header
-    'app.title': 'SI-PRESISI RESKRIM 37',
-    'app.subtitle': 'Digital Register & Recapitulation System • Polri',
+    'app.title': 'SISBINOPS',
+    'app.subtitle': 'Operations Development Information System • Digital Register & Recapitulation Polri',
     'app.logout': 'Sign Out',
     'app.role.admin': 'ADMINISTRATOR',
     'app.role.user': 'OPERATOR USER',

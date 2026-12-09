@@ -34,7 +34,7 @@ function chunk<T>(arr: T[], size: number): T[][] {
 
 const lines: string[] = [];
 lines.push('-- ============================================================================');
-lines.push('-- SI-PRESISI RESKRIM 37 — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)');
+lines.push('-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — SEED KATALOG AWAL (GENERATED, JANGAN EDIT MANUAL)');
 lines.push('-- ----------------------------------------------------------------------------');
 lines.push('-- Sumber   : src/data/initialData.ts');
 lines.push('-- Regenerate: npm run db:sql');
@@ -154,7 +154,7 @@ const installPath = resolve(here, '../supabase/sql/install.sql');
 writeFileSync(
   installPath,
   [
-    '-- SI-PRESISI RESKRIM 37 — INSTALASI LENGKAP (skema + katalog awal)',
+    '-- SISBINOPS (Sistem Informasi Pembinaan Operasi) — INSTALASI LENGKAP (skema + katalog awal)',
     '-- Tempel seluruh file ini di Supabase Dashboard → SQL Editor → Run.',
     '-- Idempotent: aman dijalankan ulang.',
     '',
