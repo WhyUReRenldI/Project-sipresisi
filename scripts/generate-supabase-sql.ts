@@ -149,8 +149,24 @@ writeFileSync(
   'utf-8'
 );
 
+// Satu file siap tempel (skema + seed) untuk Supabase SQL Editor.
+const installPath = resolve(here, '../supabase/sql/install.sql');
+writeFileSync(
+  installPath,
+  [
+    '-- SI-PRESISI RESKRIM 37 — INSTALASI LENGKAP (skema + katalog awal)',
+    '-- Tempel seluruh file ini di Supabase Dashboard → SQL Editor → Run.',
+    '-- Idempotent: aman dijalankan ulang.',
+    '',
+    schemaText,
+    '',
+    seedText,
+  ].join('\n'),
+  'utf-8'
+);
+
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
-  `✓ ${outPath} + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
+  `✓ ${outPath} + install.sql + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
     `${INITIAL_REKAP_CONFIGS.length} rekap configs, ${INITIAL_USERS.length} users — ${(bytes / 1024).toFixed(1)} KB`
 );
