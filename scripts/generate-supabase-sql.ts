@@ -11,11 +11,24 @@ import { writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  INITIAL_USERS,
   INITIAL_REGISTERS,
   INITIAL_FIELDS,
   INITIAL_REKAP_CONFIGS,
 } from '../src/data/initialData';
+
+// Akun admin awal hanya ada di skrip build (tidak ikut ke bundle browser).
+// Database yang sudah berisi akun tidak terpengaruh (on conflict do nothing).
+const SEED_USERS = [
+  {
+    id: 'u_admin1',
+    name: 'Administrator Utama Reskrim',
+    email: 'admin1',
+    role: 'ADMIN',
+    nrp: '80010001',
+    department: 'Mabes / Bag Binopsnal Ditreskrimum',
+    password: process.env.SEED_ADMIN_PASSWORD || 'admin',
+  },
+];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const outPath = resolve(here, '../supabase/sql/02_seed_catalog.sql');
@@ -40,7 +53,7 @@ lines.push('-- Sumber   : src/data/initialData.ts');
 lines.push('-- Regenerate: npm run db:sql');
 lines.push('--');
 lines.push('-- Berisi HANYA katalog struktural + akun admin awal:');
-lines.push(`--   ${INITIAL_REGISTERS.length} register, ${INITIAL_FIELDS.length} kolom, ${INITIAL_REKAP_CONFIGS.length} kolom rekap, ${INITIAL_USERS.length} akun.`);
+lines.push(`--   ${INITIAL_REGISTERS.length} register, ${INITIAL_FIELDS.length} kolom, ${INITIAL_REKAP_CONFIGS.length} kolom rekap, ${SEED_USERS.length} akun.`);
 lines.push('-- Tidak ada data entri register yang di-seed. Aman dijalankan berulang');
 lines.push('-- (on conflict do nothing) sehingga tidak menimpa data yang sudah ada.');
 lines.push('--');
@@ -52,7 +65,7 @@ lines.push('');
 
 // --- Users -----------------------------------------------------------------
 lines.push('-- 1. Akun awal -------------------------------------------------------------');
-for (const part of chunk(INITIAL_USERS, 20)) {
+for (const part of chunk(SEED_USERS, 20)) {
   lines.push(
     'insert into public.users (id, name, email, role, nrp, department, password_hash) values'
   );
@@ -168,5 +181,5 @@ writeFileSync(
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
   `✓ ${outPath} + install.sql + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
-    `${INITIAL_REKAP_CONFIGS.length} rekap configs, ${INITIAL_USERS.length} users — ${(bytes / 1024).toFixed(1)} KB`
+    `${INITIAL_REKAP_CONFIGS.length} rekap configs, ${SEED_USERS.length} users — ${(bytes / 1024).toFixed(1)} KB`
 );

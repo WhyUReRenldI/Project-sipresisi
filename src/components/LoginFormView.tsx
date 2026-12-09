@@ -27,10 +27,17 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
   const [isLoading, setIsLoading] = useState(false);
 
   const configured = isSupabaseConfigured();
-  const [systemReady, setSystemReady] = useState(() => store.getSyncState().online);
+  // 'checking' sampai pemeriksaan pertama selesai, supaya tidak menampilkan
+  // "Sistem tidak tersedia" hanya karena data belum selesai dimuat.
+  const readStatus = (): 'checking' | 'ready' | 'offline' => {
+    if (!configured) return 'offline';
+    if (store.isInitialized()) return 'ready';
+    return store.getSyncState().lastError ? 'offline' : 'checking';
+  };
+  const [systemStatus, setSystemStatus] = useState<'checking' | 'ready' | 'offline'>(readStatus);
 
   useEffect(() => {
-    const timer = setInterval(() => setSystemReady(store.getSyncState().online), 4000);
+    const timer = setInterval(() => setSystemStatus(readStatus()), 1500);
     return () => clearInterval(timer);
   }, []);
 
@@ -88,9 +95,21 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
 
         <div className="hidden sm:flex items-center gap-2 bg-slate-800/60 px-3 py-1.5 rounded-full border border-slate-700/60 text-xs font-mono text-slate-300">
           <span
-            className={`h-2 w-2 rounded-full ${systemReady ? 'bg-emerald-400' : 'bg-amber-400'}`}
+            className={`h-2 w-2 rounded-full ${
+              systemStatus === 'ready'
+                ? 'bg-emerald-400'
+                : systemStatus === 'checking'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-rose-400'
+            }`}
           />
-          <span>{systemReady ? 'Sistem siap' : 'Sistem tidak tersedia'}</span>
+          <span>
+            {systemStatus === 'ready'
+              ? 'Sistem siap'
+              : systemStatus === 'checking'
+                ? 'Memeriksa sistem…'
+                : 'Sistem tidak tersedia'}
+          </span>
         </div>
       </div>
 

@@ -1,16 +1,5 @@
-import { Register, RegisterField, RecordItem, RekapColumnConfig, User } from '../types';
+import { Register, RegisterField, RecordItem, RekapColumnConfig } from '../types';
 
-export const INITIAL_USERS: User[] = [
-  {
-    id: 'u_admin1',
-    name: 'Administrator Utama Reskrim',
-    email: 'admin1',
-    role: 'ADMIN',
-    nrp: '80010001',
-    department: 'Mabes / Bag Binopsnal Ditreskrimum',
-    password: 'admin',
-  },
-];
 export const INITIAL_REGISTERS: Register[] = [
   {
     "id": "B1",

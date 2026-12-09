@@ -32,14 +32,17 @@ audit_logs, rekap_configs). Nothing is seeded from application code at runtime;
 the register/field catalog is written to the database once, only when the
 `registers` table is empty.
 
+The app no longer seeds anything from the browser: once the tables exist the
+client only reads and writes rows. The catalog is delivered by
+`supabase/sql/install.sql` (schema + seed in one file).
+
 1. Open Supabase Dashboard → SQL Editor → New query.
-2. Paste and run `supabase/sql/01_schema.sql` (idempotent DDL, RLS, column
-   grants, `app_login` / `app_set_password` RPCs).
-3. Paste and run `supabase/sql/02_seed_catalog.sql` (register/field/rekap
-   catalog + initial admin). Skip on a database that already has data.
-   The same scripts are available inside the app at **Database & SQL** with a
-   copy button.
-4. Change the seeded admin password immediately:
+2. Paste and run `supabase/sql/install.sql` (idempotent: schema, RLS, column
+   grants, `app_login` / `app_set_password` RPCs, rekap table, delete guard
+   trigger, realtime publication, then the catalog + initial admin).
+   The same file is available inside the app at **Database & SQL** with a
+   copy button, and as separate `01_schema.sql` / `02_seed_catalog.sql`.
+3. Change the seeded admin password immediately:
    `select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');`
 
 Ordering is safe in both directions: before the SQL runs the app logs in

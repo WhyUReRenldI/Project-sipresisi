@@ -8,7 +8,7 @@ import {
   User,
   SearchResult,
 } from '../types';
-import { INITIAL_REGISTERS, INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
+import { INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
 import { formatSequenceNumber } from '../utils/sequence';
 import * as db from '../lib/supabase';
 
@@ -1236,23 +1236,20 @@ class DataStore {
       return;
     }
 
-    let registers = await db.fetchRegistersFromSupabase();
+    const registers = await db.fetchRegistersFromSupabase();
     if (registers === null) {
       this.sync.lastError = 'Gagal membaca tabel registers.';
       notifyListeners();
       return;
     }
 
+    // Katalog tidak lagi di-seed dari browser: database adalah sumber tunggal.
     if (registers.length === 0) {
-      await db.upsertRegistersToSupabase(INITIAL_REGISTERS);
-      await db.upsertFieldsToSupabase(INITIAL_FIELDS);
-      registers = (await db.fetchRegistersFromSupabase()) || [];
-    }
-    if (health.counts.fields === 0) {
-      await db.upsertFieldsToSupabase(INITIAL_FIELDS);
-    }
-    if (health.tables.rekap_configs && health.counts.rekap_configs === 0) {
-      await db.upsertRekapConfigsToSupabase(INITIAL_REKAP_CONFIGS);
+      this.sync.tablesReady = false;
+      this.sync.lastError =
+        'Database belum berisi katalog register. Jalankan SQL instalasi di menu Database & SQL.';
+      notifyListeners();
+      return;
     }
 
     const [fields, users, rekap, records, logs] = await Promise.all([
