@@ -51,7 +51,24 @@ Ordering is safe in both directions: before the SQL runs the app logs in
 through the legacy `password` column; after it runs, `app_login` verifies a
 bcrypt hash and the plaintext column no longer exists.
 
-Regenerate the SQL + `src/lib/sqlText.ts` after editing the catalog:
+### Option B — Supabase CLI (`supabase db push`)
+
+The same schema + catalog also live in `supabase/migrations/`, so the CLI
+route works without pasting anything:
+
+```bash
+supabase link --project-ref <project-ref>
+supabase db push            # CLI >= 2 memakai proyek yang di-link; versi lama: --remote
+```
+
+Both migration files are idempotent and identical to `01_schema.sql` /
+`02_seed_catalog.sql`, so re-running is safe on a database that already has
+them. If the CLI complains about Docker / `127.0.0.1:54322`, it is trying the
+local stack — that is why the linked project needs `--linked` (v2) or
+`--remote` (v1).
+
+Regenerate the SQL, the migrations, and `src/lib/sqlText.ts` after editing the
+catalog:
 
 ```bash
 npm run db:sql

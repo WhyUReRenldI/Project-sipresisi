@@ -178,8 +178,24 @@ writeFileSync(
   'utf-8'
 );
 
+// Berkas migrasi untuk Supabase CLI: `supabase db push --linked`.
+// Nama berstempel tetap (bukan waktu generate) supaya regenerasi tidak
+// menghasilkan migrasi baru; keduanya idempotent sehingga aman diulang.
+const migrationsDir = resolve(here, '../supabase/migrations');
+mkdirSync(migrationsDir, { recursive: true });
+writeFileSync(
+  resolve(migrationsDir, '20251201000000_init_schema.sql'),
+  `${schemaText}`,
+  'utf-8'
+);
+writeFileSync(
+  resolve(migrationsDir, '20251201000100_seed_catalog.sql'),
+  `${seedText}`,
+  'utf-8'
+);
+
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
-  `✓ ${outPath} + install.sql + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
+  `✓ ${outPath} + install.sql + supabase/migrations/*.sql + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +
     `${INITIAL_REKAP_CONFIGS.length} rekap configs, ${SEED_USERS.length} users — ${(bytes / 1024).toFixed(1)} KB`
 );
