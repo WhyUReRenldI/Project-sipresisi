@@ -68,8 +68,33 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   });
 
   // Re-sync form values and next auto sequence number whenever modal opens or props update
+  //
+  // PENTING: jangan memakai `fields` (array) sebagai dependency langsung.
+  // RegisterView memanggil store.getFieldsByRegisterId() tiap render, jadi
+  // referensi array-nya SELALU baru setiap kali store memberi notifikasi
+  // (polling 3 detik, dsb). Dengan dependency array, effect ini jalan terus
+  // dan setFormValues() menghapus ketikan user yang belum selesai.
+  // Kita pakai sidik jari string yang stabil, plus penjaga agar form hanya
+  // di-reset saat modal benar-benar dibuka atau record yang diedit berganti.
+  const fieldsSignature = React.useMemo(
+    () => fields.map((f) => `${f.id}:${f.fieldKey}`).join('|'),
+    [fields]
+  );
+
+  const initialisedForRef = React.useRef<string | null>(null);
+
   React.useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      initialisedForRef.current = null;
+      return;
+    }
+
+    const recordKey = initialRecord?.id || 'new';
+    const initKey = `${recordKey}::${registerCode}::${fieldsSignature}`;
+    // Sudah pernah diinisialisasi untuk record+register yang sama -> jangan
+    // sentuh form lagi, biarkan ketikan user utuh.
+    if (initialisedForRef.current === initKey) return;
+    initialisedForRef.current = initKey;
 
     if (initialRecord) {
       setFormValues({ ...initialRecord.values });
@@ -96,7 +121,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
       setRefKeyValue('');
       setSearchWord('');
     }
-  }, [isOpen, initialRecord, registerCode, fields]);
+  }, [isOpen, initialRecord, registerCode, fieldsSignature]);
 
   // Get active candidate source registers for linking (all B1-B19 and R20-R37 except current if needed)
   const availableRegisters = useMemo(() => {
