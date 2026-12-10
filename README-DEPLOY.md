@@ -28,13 +28,15 @@ which builds the pushed commit. `main` is the watched branch.
 ## Database schema / migration
 
 All application data lives in Supabase (users, registers, fields, records,
-audit_logs, rekap_configs). Nothing is seeded from application code at runtime;
-the register/field catalog is written to the database once, only when the
-`registers` table is empty.
-
-The app no longer seeds anything from the browser: once the tables exist the
-client only reads and writes rows. The catalog is delivered by
+audit_logs, rekap_configs). The register/field catalog is delivered by
 `supabase/sql/install.sql` (schema + seed in one file).
+
+The client never stores business data in the browser. On first run, if the
+database has no register catalog yet and legacy `app_data_*` keys still exist
+in `localStorage`, the app uploads that one-time browser copy (users, registers,
+fields, records, rekap) to Supabase and only then removes the old keys. If
+Supabase is not configured, or the SQL install has not been run, the legacy
+browser data is left untouched so the migration can be retried.
 
 1. Open Supabase Dashboard → SQL Editor → New query.
 2. Paste and run `supabase/sql/install.sql` (idempotent: schema, RLS, column

@@ -11,6 +11,11 @@ import {
 import { INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
 import { formatSequenceNumber } from '../utils/sequence';
 import * as db from '../lib/supabase';
+import {
+  importLegacySnapshotToSupabase,
+  LegacySnapshot,
+  readLegacySnapshot,
+} from '../lib/legacyMigration';
 
 // ---------------------------------------------------------------------------
 // Arsitektur data
@@ -174,6 +179,7 @@ class DataStore {
   private cursor: string | null = null;
   private lastFullRefreshAt = 0;
   private health: db.DatabaseHealth | null = null;
+  private legacySnapshot: LegacySnapshot | null = null;
   private sync: SyncState = {
     configured: db.isSupabaseConfigured(),
     online: false,
@@ -185,7 +191,9 @@ class DataStore {
   };
 
   constructor() {
-    this.purgeLegacyStorage();
+    // Read, but do not delete, data from older browser-only versions. It is
+    // removed only after a successful upload to Supabase.
+    this.legacySnapshot = readLegacySnapshot();
   }
 
   /** Buang seluruh data lama yang dulu disimpan di browser. */
@@ -193,8 +201,51 @@ class DataStore {
     try {
       if (typeof localStorage === 'undefined') return;
       LEGACY_DATA_KEYS.forEach((k) => localStorage.removeItem(k));
+      this.legacySnapshot = null;
     } catch (e) {
       console.warn('Pembersihan storage lama gagal:', e);
+    }
+  }
+
+  /**
+   * Move data from the legacy browser database into Supabase before the old
+   * keys are deleted.
+   *
+   * - If the database already has a register catalog, Supabase wins and the
+   *   stale browser copy is discarded.
+   * - If the database is empty, the legacy catalog and records are uploaded,
+   *   then the browser copy is removed.
+   * - If Supabase is not configured or the SQL install has not run, the
+   *   browser copy is kept so the migration can be retried later.
+   */
+  private async migrateLegacyDataIfPossible(): Promise<void> {
+    if (!this.legacySnapshot) {
+      this.purgeLegacyStorage();
+      return;
+    }
+    if (!db.isSupabaseConfigured()) return;
+
+    const health = await db.checkDatabaseHealth();
+    if (!health.reachable) return;
+
+    const coreTables = ['users', 'registers', 'fields', 'records'] as const;
+    if (coreTables.some((table) => !health.tables[table])) return;
+
+    const remoteRegisters = await db.fetchRegistersFromSupabase();
+    if (remoteRegisters === null) return;
+
+    if (remoteRegisters.length > 0) {
+      // Database sudah berisi katalog: data pusat yang menang.
+      this.purgeLegacyStorage();
+      return;
+    }
+
+    const migrated = await importLegacySnapshotToSupabase(this.legacySnapshot);
+    if (migrated) {
+      this.purgeLegacyStorage();
+    } else {
+      this.sync.lastError =
+        'Migrasi data lama ke database gagal. Data browser dipertahankan; muat ulang halaman untuk mencoba lagi.';
     }
   }
 
@@ -1386,6 +1437,12 @@ class DataStore {
       }
 
       this.setupAutoSyncListeners();
+
+      // Migrasikan data browser lama (jika ada) sebelum hydrate. Supabase tetap
+      // menjadi sumber data; blok ini hanya mencegah kehilangan data pengguna
+      // dari versi aplikasi yang masih memakai localStorage.
+      await this.migrateLegacyDataIfPossible();
+
       await this.hydrate();
 
       if (!this.realtimeOff) {
