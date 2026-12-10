@@ -42,7 +42,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   const confirmResetData = () => {
     store.resetToDefaultData();
     setResetModalOpen(false);
-    window.location.reload();
   };
 
   return (
@@ -164,7 +163,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             onClick={() => setResetModalOpen(true)}
             className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 rounded-lg transition"
-            title="Reset Data Ke Default Staging"
+            title="Muat Ulang Data dari Supabase"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
@@ -190,12 +189,13 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <RotateCcw className="h-6 w-6" />
               </div>
               <div>
-                <h3 className="text-base font-black text-slate-900">Reset Seluruh Database System</h3>
-                <p className="text-xs text-slate-500">Setel ulang data dan konfigurasi ke posisi awal</p>
+                <h3 className="text-base font-black text-slate-900">Muat Ulang Data dari Supabase</h3>
+                <p className="text-xs text-slate-500">Singkronkan tampilan dengan database server</p>
               </div>
             </div>
-            <p className="text-xs text-slate-700 leading-relaxed bg-red-50 p-3 rounded-xl border border-red-100 font-medium">
-              Apakah Anda yakin ingin mengembalikan seluruh data register, kolom, dan akun ke status setel ulang awal? Tindakan ini akan menghapus entri lokal sementara.
+            <p className="text-xs text-slate-700 leading-relaxed bg-blue-50 p-3 rounded-xl border border-blue-100 font-medium">
+              Data bisnis tidak lagi disimpan di browser. Tindakan ini akan mengambil ulang seluruh
+              data register, kolom, dan akun dari Supabase sebagai sumber data utama.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -206,9 +206,9 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
               <button
                 onClick={confirmResetData}
-                className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl shadow-md transition"
+                className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition"
               >
-                Ya, Reset Seluruh System
+                Muat Ulang Sekarang
               </button>
             </div>
           </div>

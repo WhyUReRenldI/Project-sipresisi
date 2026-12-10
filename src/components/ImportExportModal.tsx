@@ -238,38 +238,20 @@ export const ImportExportModal: React.FC = () => {
       if (rawText.trim().startsWith('[') || rawText.trim().startsWith('{')) {
         const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.records || parsed.fields || parsed.registers)) {
-          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data 37 Register dan konfigurasi kolom ke sistem?')) {
-            if (parsed.registers && Array.isArray(parsed.registers)) {
-              localStorage.setItem('app_data_registers_v1', JSON.stringify(parsed.registers));
-            }
-            if (parsed.fields && Array.isArray(parsed.fields)) {
-              localStorage.setItem('app_data_fields_v3', JSON.stringify(parsed.fields));
-            }
-            if (parsed.records && Array.isArray(parsed.records)) {
-              localStorage.setItem('app_data_records_v3', JSON.stringify(parsed.records));
-            }
-            if (parsed.rekapConfigs && Array.isArray(parsed.rekapConfigs)) {
-              localStorage.setItem('app_data_rekap_configs_v1', JSON.stringify(parsed.rekapConfigs));
-            }
+          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data 37 Register dan konfigurasi kolom ke database Supabase?')) {
+            const ok = await store.importFullBackup({
+              users: parsed.users,
+              registers: parsed.registers,
+              fields: parsed.fields,
+              records: parsed.records,
+              rekapConfigs: parsed.rekapConfigs,
+            });
 
-            try {
-              await fetch('/api/save-initial-data', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  users: store.getUsers(),
-                  registers: parsed.registers || store.getRegisters(),
-                  fields: parsed.fields || store.getAllFields(),
-                  records: parsed.records || store.getAllRecords(),
-                  rekapConfigs: parsed.rekapConfigs || store.getRekapConfigs(),
-                }),
-              });
-            } catch (e) {
-              console.error('Failed to sync to initialData.ts during restore:', e);
+            if (ok) {
+              alert('✓ RESTORE BERHASIL! Seluruh data dari file backup telah dimuat ke Supabase dan tersinkron ke semua perangkat.');
+            } else {
+              alert('⚠️ RESTORE GAGAL. Pastikan Supabase terhubung dan migration SQL sudah dijalankan.');
             }
-
-            alert('✓ RESTORE & SINKRONISASI INITIAL DATA BERHASIL! Seluruh 37 Register dan datanya telah dimuat ulang & dikunci ke Kode Sumber (initialData.ts) untuk siap dipublish.');
-            window.location.reload();
             return;
           }
         }
@@ -408,7 +390,7 @@ export const ImportExportModal: React.FC = () => {
     if (res.success) {
       setSavePresetMsg({
         type: 'success',
-        text: '✅ BERHASIL! Seluruh susunan kolom dan data saat ini telah disimpan ke Kode Sumber Aplikasi (initialData.ts). Saat Anda menekan Publish, tampilan inilah yang akan otomatis muncul sebagai default di semua perangkat!',
+        text: '✅ BERHASIL! Seluruh data dan konfigurasi saat ini sudah tersimpan permanen di Supabase dan otomatis tampil di semua perangkat.',
       });
     } else {
       setSavePresetMsg({
@@ -932,16 +914,18 @@ export const ImportExportModal: React.FC = () => {
         </div>
       )}
 
-      {/* Save Preset To Source Code for Publish */}
+      {/* Sync current data to Supabase */}
       <div className="bg-gradient-to-r from-blue-900 to-slate-900 rounded-xl border border-blue-800 p-6 shadow-md text-white space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 font-mono font-bold text-xs text-blue-300 uppercase tracking-wider">
               <Sparkles className="h-4 w-4 text-amber-400" />
-              <span>KUNCI DATA & KOLOM SAAT INI UNTUK HASIL PUBLISH</span>
+              <span>SINKRONKAN DATA & KOLOM SAAT INI KE SUPABASE</span>
             </div>
             <p className="text-xs text-slate-300 font-medium mt-1 leading-relaxed">
-              Gunakan tombol ini setelah Anda selesai menyesuaikan kolom/data di browser ini. Fitur ini akan menyimpan susunan kolom & data Anda secara permanen langsung ke file Kode Sumber Default (<code className="bg-blue-950 px-1.5 py-0.5 rounded text-blue-300 font-mono">initialData.ts</code>), sehingga saat Anda menekan <strong>Publish</strong>, aplikasi hasil publish akan otomatis menampilkan data ini di perangkat manapun.
+              Gunakan tombol ini untuk memastikan seluruh data dan konfigurasi yang sedang tampil
+              sudah tersimpan permanen di Supabase. Supabase adalah sumber data utama aplikasi dan
+              otomatis dipakai di semua perangkat.
             </p>
           </div>
 
@@ -951,7 +935,7 @@ export const ImportExportModal: React.FC = () => {
             className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 px-5 py-2.5 text-xs font-black transition shadow-lg disabled:opacity-50 font-mono cursor-pointer"
           >
             <RefreshCw className={`h-4 w-4 ${savePresetLoading ? 'animate-spin' : ''}`} />
-            <span>{savePresetLoading ? 'Menyimpan...' : 'Jadikan Default Initial (Untuk Publish)'}</span>
+            <span>{savePresetLoading ? 'Menyimpan...' : 'Simpan Permanen ke Supabase'}</span>
           </button>
         </div>
 

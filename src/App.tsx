@@ -16,14 +16,28 @@ import { RegisterColumnConfigView } from './components/RegisterColumnConfigView'
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => store.getCurrentUser());
   const [isAuth, setIsAuth] = useState(() => store.isAuthenticated());
+  const [isReady, setIsReady] = useState(() => store.isReady());
+  const [syncError, setSyncError] = useState<string | null>(() => store.getSyncError());
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [activeView, setActiveView] = useState('dashboard');
   const [selectedRegisterCode, setSelectedRegisterCode] = useState('B1');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
   useEffect(() => {
+    // Re-read synchronously in case initialization already completed before
+    // this effect subscribed to store notifications.
+    setCurrentUser(store.getCurrentUser());
+    setIsAuth(store.isAuthenticated());
+    setIsReady(store.isReady());
+    setSyncError(store.getSyncError());
+
+    void store.initialize();
+
     const unsub = subscribeStore(() => {
       setCurrentUser(store.getCurrentUser());
       setIsAuth(store.isAuthenticated());
+      setIsReady(store.isReady());
+      setSyncError(store.getSyncError());
     });
     return unsub;
   }, []);
@@ -50,6 +64,24 @@ export default function App() {
     setActiveView('dashboard');
   };
 
+  if (!isReady) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-slate-950 text-slate-100 font-sans">
+        <div className="flex flex-col items-center gap-4">
+          <div className="h-10 w-10 animate-spin rounded-full border-2 border-slate-600 border-t-blue-500" />
+          <div className="text-center">
+            <p className="text-sm font-bold font-mono tracking-wider text-white">
+              MENGHUBUNGKAN KE DATABASE SUPABASE
+            </p>
+            <p className="mt-1 text-xs font-mono text-slate-400">
+              Memuat data register dari server...
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!isAuth || !currentUser) {
     return (
       <LoginFormView
@@ -64,6 +96,26 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-100 font-sans text-slate-800 antialiased">
       <div className="flex flex-col w-full h-full">
+        {syncError && !bannerDismissed && (
+          <div className="flex items-start justify-between gap-3 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+            <div className="flex items-start gap-2">
+              <span className="font-bold">Database warning:</span>
+              <span>{syncError}</span>
+              {store.isUsingFallback() && (
+                <span className="font-mono text-[10px] text-amber-700">
+                  (mode data bawaan, tidak dipersist)
+                </span>
+              )}
+            </div>
+            <button
+              onClick={() => setBannerDismissed(true)}
+              className="shrink-0 font-bold text-amber-700 hover:text-amber-900"
+              aria-label="Tutup peringatan"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         {/* Top Navigation */}
         <Navbar
           currentUser={currentUser}

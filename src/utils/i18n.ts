@@ -4,7 +4,7 @@ const LANGUAGE_STORAGE_KEY = 'app_language_v1';
 
 export function getLanguage(): Language {
   try {
-    const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
+    const saved = sessionStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (saved === 'en' || saved === 'id') return saved;
   } catch (e) {
     console.error('Failed to get language:', e);
@@ -14,7 +14,7 @@ export function getLanguage(): Language {
 
 export function setLanguage(lang: Language): void {
   try {
-    localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+    sessionStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
     window.dispatchEvent(new Event('language_changed'));
   } catch (e) {
     console.error('Failed to set language:', e);

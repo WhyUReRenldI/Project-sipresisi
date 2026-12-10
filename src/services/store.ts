@@ -17,34 +17,35 @@ import {
 import { formatSequenceNumber } from '../utils/sequence';
 import {
   isSupabaseConfigured,
-  syncRecordToSupabase,
-  deleteRecordFromSupabase,
-  syncAuditLogToSupabase,
-  syncUserToSupabase,
-  deleteUserFromSupabase,
-  syncRegisterToSupabase,
-  fetchRegistersFromSupabase,
-  syncFieldsToSupabase,
-  fetchFieldsFromSupabase,
-  deleteFieldFromSupabase,
   fetchRecordsFromSupabase,
   fetchAuditLogsFromSupabase,
   fetchUsersFromSupabase,
+  fetchRegistersFromSupabase,
+  fetchFieldsFromSupabase,
+  fetchRekapConfigsFromSupabase,
+  syncRecordToSupabase,
+  syncRecordsToSupabase,
+  deleteRecordFromSupabase,
+  deleteRecordsForRegisterFromSupabase,
+  syncAuditLogToSupabase,
+  syncUserToSupabase,
+  syncUsersToSupabase,
+  deleteUserFromSupabase,
+  syncRegisterToSupabase,
+  syncRegistersToSupabase,
+  deleteRegisterFromSupabase,
+  syncFieldsToSupabase,
+  deleteFieldFromSupabase,
+  deleteFieldsForRegisterFromSupabase,
+  syncRekapConfigsToSupabase,
+  deleteRekapConfigFromSupabase,
   subscribeSupabaseRealtime,
 } from '../lib/supabase';
+import { migrateLegacyLocalStorageToSupabase } from '../lib/legacyMigration';
 
-const STORAGE_KEYS = {
-  USERS: 'app_data_users_v4',
-  CURRENT_USER: 'app_data_current_user_v4',
-  IS_AUTH: 'app_data_is_auth_v4',
-  REGISTERS: 'app_data_registers_v1',
-  FIELDS: 'app_data_fields_v3',
-  RECORDS: 'app_data_records_v3',
-  REKAP_CONFIGS: 'app_data_rekap_configs_v1',
-  AUDIT_LOGS: 'app_data_audit_logs_v1',
-  SEQUENCES: 'app_data_sequences_v1',
-  DELETED_IDS: 'app_data_deleted_record_ids_v1',
-};
+// The auth session id is the ONLY thing kept in the browser (sessionStorage).
+// It is cleared when the tab closes. Business data is never stored locally.
+const SESSION_USER_KEY = 'sipresisi_session_user_id';
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -60,73 +61,383 @@ function notifyListeners() {
   listeners.forEach((fn) => fn());
 }
 
-// Helper to safely read localStorage
-function getItem<T>(key: string, fallback: T): T {
-  try {
-    if (typeof localStorage === 'undefined') return fallback;
-    const data = localStorage.getItem(key);
-    return data ? JSON.parse(data) : fallback;
-  } catch (e) {
-    return fallback;
-  }
+function buildDefaultFields(registerId: string): RegisterField[] {
+  return [
+    { id: `f_${registerId}_1`, registerId, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+    { id: `f_${registerId}_2`, registerId, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+    { id: `f_${registerId}_3`, registerId, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+    { id: `f_${registerId}_4`, registerId, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+    { id: `f_${registerId}_5`, registerId, fieldKey: 'uraian', fieldLabel: 'URAIAN / KASUS / PERKARA', fieldType: 'text', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
+    { id: `f_${registerId}_6`, registerId, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 6, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
+  ];
 }
 
-// Helper to safely write localStorage
-function setItem<T>(key: string, value: T): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(key, JSON.stringify(value));
-    notifyListeners();
-  } catch (e) {
-    console.error(`Failed to write key ${key} to localStorage:`, e);
-  }
+interface RemoteData {
+  users: User[];
+  registers: Register[];
+  fields: RegisterField[];
+  records: RecordItem[];
+  rekapConfigs: RekapColumnConfig[];
+  auditLogs: AuditLog[];
 }
 
-// Store Class / Controller
+/**
+ * Supabase-backed application store.
+ *
+ * Supabase is the single source of truth. The store keeps an in-memory cache so
+ * existing synchronous getters continue to work, and every mutation is written
+ * straight to Supabase. localStorage is never used as a database.
+ */
 class DataStore {
-  // Users & Auth
-  getUsers(): User[] {
-    const stored = getItem<User[]>(STORAGE_KEYS.USERS, INITIAL_USERS);
-    const storedList = Array.isArray(stored) ? stored : [];
-    const storedEmails = new Set(storedList.map((u) => u.email.toLowerCase().trim()));
+  private users: User[] = [];
+  private registers: Register[] = [];
+  private fields: RegisterField[] = [];
+  private records: RecordItem[] = [];
+  private rekapConfigs: RekapColumnConfig[] = [];
+  private auditLogs: AuditLog[] = [];
 
-    let hasNew = false;
-    const merged = [...storedList];
+  private currentUserId: string | null = null;
+  private ready = false;
+  private usingFallback = false;
+  private syncError: string | null = null;
 
-    INITIAL_USERS.forEach((initU) => {
-      if (!storedEmails.has(initU.email.toLowerCase().trim())) {
-        merged.push(initU);
-        hasNew = true;
-        syncUserToSupabase(initU);
-      }
-    });
+  private initializing: Promise<void> | null = null;
+  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private realtimeUnsub: (() => void) | null = null;
+  private pendingWrites = 0;
+  private refreshQueued = false;
+  private mutationVersion = 0;
 
-    if (hasNew || storedList.length === 0) {
-      setItem(STORAGE_KEYS.USERS, merged);
+  // -------------------------------------------------------------------------
+  // Lifecycle / status
+  // -------------------------------------------------------------------------
+
+  isReady(): boolean {
+    return this.ready;
+  }
+
+  isUsingFallback(): boolean {
+    return this.usingFallback;
+  }
+
+  getSyncError(): string | null {
+    return this.syncError;
+  }
+
+  async initialize(): Promise<void> {
+    if (this.ready) return;
+    if (!this.initializing) {
+      this.initializing = this.doInitialize();
+    }
+    return this.initializing;
+  }
+
+  private async doInitialize(): Promise<void> {
+    this.currentUserId = this.readSessionUserId();
+
+    if (!isSupabaseConfigured()) {
+      this.loadBundledFallback();
+      this.usingFallback = true;
+      this.syncError =
+        'Supabase belum dikonfigurasi. Atur VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY, lalu jalankan migration SQL.';
+      this.ready = true;
+      notifyListeners();
+      this.initializing = null;
+      return;
     }
 
-    return merged;
+    try {
+      let data = await this.fetchRemoteData();
+
+      // One-time migration from the legacy localStorage database. Only runs
+      // when Supabase is still completely empty, so remote data is safe.
+      const isCompletelyEmpty =
+        data.users.length === 0 &&
+        data.registers.length === 0 &&
+        data.fields.length === 0 &&
+        data.records.length === 0;
+
+      if (isCompletelyEmpty) {
+        const migrated = await migrateLegacyLocalStorageToSupabase();
+        if (migrated) {
+          data = await this.fetchRemoteData();
+        }
+      }
+
+      // First-run bootstrap from the bundled default dataset.
+      const isFreshDatabase =
+        data.users.length === 0 && data.registers.length === 0 && data.records.length === 0;
+
+      if (isFreshDatabase) {
+        // registers must exist before fields (foreign key), so seed in stages.
+        await Promise.all([
+          syncUsersToSupabase(INITIAL_USERS),
+          syncRegistersToSupabase(INITIAL_REGISTERS),
+        ]);
+        await Promise.all([
+          syncFieldsToSupabase(INITIAL_FIELDS),
+          syncRekapConfigsToSupabase(INITIAL_REKAP_CONFIGS),
+          syncRecordsToSupabase(INITIAL_RECORDS),
+        ]);
+        data = {
+          users: INITIAL_USERS,
+          registers: INITIAL_REGISTERS,
+          fields: INITIAL_FIELDS,
+          records: INITIAL_RECORDS,
+          rekapConfigs: INITIAL_REKAP_CONFIGS,
+          auditLogs: [],
+        };
+      } else {
+        // Repair partially seeded tables without touching existing rows.
+        if (data.users.length === 0) {
+          await syncUsersToSupabase(INITIAL_USERS);
+          data.users = INITIAL_USERS;
+        }
+        if (data.registers.length === 0) {
+          await syncRegistersToSupabase(INITIAL_REGISTERS);
+          data.registers = INITIAL_REGISTERS;
+        }
+        if (data.fields.length === 0) {
+          await syncFieldsToSupabase(INITIAL_FIELDS);
+          data.fields = INITIAL_FIELDS;
+        }
+        if (data.rekapConfigs.length === 0) {
+          await syncRekapConfigsToSupabase(INITIAL_REKAP_CONFIGS);
+          data.rekapConfigs = INITIAL_REKAP_CONFIGS;
+        }
+      }
+
+      this.applyRemoteData(data);
+      this.usingFallback = false;
+      this.syncError = null;
+      this.startRealtime();
+      this.startPolling();
+    } catch (err) {
+      console.error('Supabase initialization failed:', err);
+      this.loadBundledFallback();
+      this.usingFallback = true;
+      this.syncError =
+        'Gagal terhubung ke Supabase. Pastikan URL/Key benar dan migration SQL sudah dijalankan.';
+    } finally {
+      this.ready = true;
+      this.initializing = null;
+      notifyListeners();
+    }
+  }
+
+  /** Re-fetch everything from Supabase and update the in-memory cache. */
+  async refresh(): Promise<void> {
+    if (!isSupabaseConfigured()) return;
+
+    // Do not overwrite optimistic state while writes are still in flight.
+    if (this.pendingWrites > 0) {
+      this.refreshQueued = true;
+      return;
+    }
+
+    const versionAtStart = this.mutationVersion;
+
+    try {
+      const data = await this.fetchRemoteData();
+
+      // A local mutation happened while fetching; discard this snapshot and
+      // fetch again so optimistic changes are not lost.
+      if (this.mutationVersion !== versionAtStart) {
+        this.scheduleRefresh(300);
+        return;
+      }
+
+      const changed = this.applyRemoteData(data);
+      if (changed) {
+        this.syncError = null;
+        notifyListeners();
+      }
+    } catch (err) {
+      console.error('Supabase refresh failed:', err);
+    }
+  }
+
+  private scheduleRefresh(delay = 300): void {
+    if (!isSupabaseConfigured()) return;
+    if (this.pendingWrites > 0) {
+      this.refreshQueued = true;
+      return;
+    }
+    if (this.refreshTimer) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.refresh();
+    }, delay);
+  }
+
+  private startRealtime(): void {
+    if (this.realtimeUnsub) return;
+    this.realtimeUnsub = subscribeSupabaseRealtime(() => this.scheduleRefresh());
+  }
+
+  private startPolling(): void {
+    if (typeof window === 'undefined' || this.pollTimer) return;
+    // Realtime is primary; polling is a safety net for missed events.
+    this.pollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void this.refresh();
+    }, 15000);
+
+    window.addEventListener('focus', () => void this.refresh());
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void this.refresh();
+    });
+  }
+
+  /** Keep old name used by the setup modal: connect + initial sync. */
+  async initSupabaseSync(): Promise<void> {
+    this.ready = false;
+    this.initializing = null;
+    notifyListeners();
+    await this.initialize();
+    await this.refresh();
+  }
+
+  /** Kept for backwards compatibility with the setup modal. */
+  async pollSupabaseData(): Promise<void> {
+    await this.refresh();
+  }
+
+  private async fetchRemoteData(): Promise<RemoteData> {
+    const [users, registers, fields, records, rekapConfigs, auditLogs] = await Promise.all([
+      fetchUsersFromSupabase(),
+      fetchRegistersFromSupabase(),
+      fetchFieldsFromSupabase(),
+      fetchRecordsFromSupabase(),
+      fetchRekapConfigsFromSupabase(),
+      fetchAuditLogsFromSupabase(),
+    ]);
+
+    if (users === null || registers === null || fields === null || records === null) {
+      throw new Error(
+        'Tabel Supabase tidak lengkap. Jalankan migration SQL (users, registers, fields, records).'
+      );
+    }
+
+    return {
+      users,
+      registers,
+      fields,
+      // Ignore legacy rows that older builds stored inside the records table.
+      records: records.filter((r) => !String(r.registerId).startsWith('_sys_')),
+      // These tables may be missing on older deployments; degrade gracefully.
+      rekapConfigs: rekapConfigs ?? [],
+      auditLogs: auditLogs ?? [],
+    };
+  }
+
+  private applyRemoteData(data: RemoteData): boolean {
+    let changed =
+      JSON.stringify(this.users) !== JSON.stringify(data.users) ||
+      JSON.stringify(this.registers) !== JSON.stringify(data.registers) ||
+      JSON.stringify(this.fields) !== JSON.stringify(data.fields) ||
+      JSON.stringify(this.records) !== JSON.stringify(data.records) ||
+      JSON.stringify(this.rekapConfigs) !== JSON.stringify(data.rekapConfigs) ||
+      JSON.stringify(this.auditLogs) !== JSON.stringify(data.auditLogs);
+
+    this.users = data.users;
+    this.registers = data.registers;
+    this.fields = data.fields;
+    this.records = data.records;
+    this.rekapConfigs = data.rekapConfigs;
+    this.auditLogs = data.auditLogs;
+
+    // If the signed-in account was removed remotely, end the session.
+    if (this.currentUserId && !this.users.some((u) => u.id === this.currentUserId)) {
+      this.currentUserId = null;
+      this.writeSessionUserId(null);
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  private loadBundledFallback(): void {
+    this.users = INITIAL_USERS;
+    this.registers = INITIAL_REGISTERS;
+    this.fields = INITIAL_FIELDS;
+    this.records = INITIAL_RECORDS;
+    this.rekapConfigs = INITIAL_REKAP_CONFIGS;
+    this.auditLogs = [];
+  }
+
+  // Best-effort write-through. Optimistic UI stays, and a failed write triggers
+  // a refresh so the UI converges back to the authoritative Supabase state.
+  private persistWrite(task: Promise<boolean>, label: string): void {
+    if (!isSupabaseConfigured()) return;
+
+    this.pendingWrites += 1;
+    this.mutationVersion += 1;
+
+    void task
+      .then((ok) => {
+        if (!ok) {
+          this.syncError = `Gagal menyimpan ${label} ke Supabase.`;
+          notifyListeners();
+          this.scheduleRefresh(1000);
+        }
+      })
+      .catch((err) => {
+        console.error(`Failed to persist ${label}:`, err);
+        this.syncError = `Gagal menyimpan ${label} ke Supabase.`;
+        notifyListeners();
+        this.scheduleRefresh(1000);
+      })
+      .finally(() => {
+        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+        if (this.pendingWrites === 0 && this.refreshQueued) {
+          this.refreshQueued = false;
+          this.scheduleRefresh(150);
+        }
+      });
+  }
+
+  // -------------------------------------------------------------------------
+  // Session
+  // -------------------------------------------------------------------------
+
+  private readSessionUserId(): string | null {
+    try {
+      if (typeof sessionStorage === 'undefined') return null;
+      return sessionStorage.getItem(SESSION_USER_KEY);
+    } catch {
+      return null;
+    }
+  }
+
+  private writeSessionUserId(id: string | null): void {
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      if (id) sessionStorage.setItem(SESSION_USER_KEY, id);
+      else sessionStorage.removeItem(SESSION_USER_KEY);
+    } catch {
+      // ignore
+    }
   }
 
   isAuthenticated(): boolean {
-    return getItem<boolean>(STORAGE_KEYS.IS_AUTH, false);
+    return this.getCurrentUser() !== null;
   }
 
   getCurrentUser(): User | null {
-    const isAuth = this.isAuthenticated();
-    if (!isAuth) return null;
-    const users = this.getUsers();
-    const current = getItem<User | null>(STORAGE_KEYS.CURRENT_USER, null);
-    return current || users[0] || INITIAL_USERS[0];
+    if (!this.currentUserId) return null;
+    return this.users.find((u) => u.id === this.currentUserId) || null;
   }
 
   setCurrentUser(user: User): void {
-    setItem(STORAGE_KEYS.CURRENT_USER, user);
+    this.currentUserId = user.id;
+    this.writeSessionUserId(user.id);
+    notifyListeners();
   }
 
   login(email: string, password?: string): { success: boolean; message: string; user?: User } {
-    const users = this.getUsers();
-    const targetUser = users.find(
+    const targetUser = this.users.find(
       (u) => u.email.toLowerCase().trim() === email.toLowerCase().trim()
     );
 
@@ -138,8 +449,7 @@ class DataStore {
       return { success: false, message: 'Kata sandi / Password salah!' };
     }
 
-    setItem(STORAGE_KEYS.CURRENT_USER, targetUser);
-    setItem(STORAGE_KEYS.IS_AUTH, true);
+    this.setCurrentUser(targetUser);
     this.addAuditLog(
       'CREATE',
       'AUTH',
@@ -150,50 +460,79 @@ class DataStore {
     return { success: true, message: 'Berhasil login!', user: targetUser };
   }
 
+  loginAsUser(user: User): void {
+    this.setCurrentUser(user);
+    this.addAuditLog(
+      'CREATE',
+      'AUTH',
+      user.id,
+      `User ${user.name} (${user.role}) berhasil masuk melalui Quick Login Demo.`
+    );
+  }
+
+  logout(): void {
+    const currentUser = this.getCurrentUser();
+    if (currentUser) {
+      this.addAuditLog(
+        'DELETE',
+        'AUTH',
+        currentUser.id,
+        `User ${currentUser.name} keluar dari sistem.`
+      );
+    }
+    this.currentUserId = null;
+    this.writeSessionUserId(null);
+    notifyListeners();
+  }
+
+  // -------------------------------------------------------------------------
+  // Users
+  // -------------------------------------------------------------------------
+
+  getUsers(): User[] {
+    return [...this.users];
+  }
+
   updateUser(userId: string, updatedFields: Partial<User>): boolean {
-    const users = this.getUsers();
-    const idx = users.findIndex((u) => u.id === userId);
+    const idx = this.users.findIndex((u) => u.id === userId);
     if (idx === -1) return false;
 
-    users[idx] = { ...users[idx], ...updatedFields };
-    setItem(STORAGE_KEYS.USERS, users);
+    const updated = { ...this.users[idx], ...updatedFields };
+    this.users[idx] = updated;
+    notifyListeners();
 
-    // If active current user updated, refresh session
-    const current = getItem<User | null>(STORAGE_KEYS.CURRENT_USER, null);
-    if (current && current.id === userId) {
-      setItem(STORAGE_KEYS.CURRENT_USER, users[idx]);
-    }
-
-    // Sync to Supabase
-    syncUserToSupabase(users[idx]);
+    this.persistWrite(syncUserToSupabase(updated), 'data user');
 
     this.addAuditLog(
       'UPDATE',
       'USER_SETTING',
       userId,
-      `Admin mengubah data/password akun user: ${users[idx].name} (${users[idx].email})`
+      `Admin mengubah data/password akun user: ${updated.name} (${updated.email})`
     );
 
     return true;
   }
 
   addUser(newUser: Partial<User>): User {
-    const users = this.getUsers();
+    const baseEmail = (newUser.email || `user_${Date.now()}`).trim();
+    const emailTaken = this.users.some(
+      (u) => u.email.toLowerCase().trim() === baseEmail.toLowerCase()
+    );
+
     const created: User = {
       id: `usr_${Date.now()}`,
       name: newUser.name || 'User Baru',
-      email: newUser.email || `user_${Date.now()}`,
+      email: emailTaken ? `${baseEmail}_${Date.now()}` : baseEmail,
       role: newUser.role || 'USER',
       nrp: newUser.nrp || '8500000',
       department: newUser.department || 'Petugas Operator Reskrim',
       password: newUser.password || 'user123',
     };
 
-    users.push(created);
-    setItem(STORAGE_KEYS.USERS, users);
+    this.users.push(created);
+    notifyListeners();
 
-    // Sync to Supabase
-    syncUserToSupabase(created);
+    this.persistWrite(syncUserToSupabase(created), 'akun user baru');
 
     this.addAuditLog(
       'CREATE',
@@ -206,15 +545,17 @@ class DataStore {
   }
 
   deleteUser(userId: string): boolean {
-    const users = this.getUsers();
-    const target = users.find((u) => u.id === userId);
+    const target = this.users.find((u) => u.id === userId);
     if (!target) return false;
 
-    const filtered = users.filter((u) => u.id !== userId);
-    setItem(STORAGE_KEYS.USERS, filtered);
+    this.users = this.users.filter((u) => u.id !== userId);
+    if (this.currentUserId === userId) {
+      this.currentUserId = null;
+      this.writeSessionUserId(null);
+    }
+    notifyListeners();
 
-    // Sync to Supabase
-    deleteUserFromSupabase(userId);
+    this.persistWrite(deleteUserFromSupabase(userId), 'penghapusan user');
 
     this.addAuditLog(
       'DELETE',
@@ -226,62 +567,25 @@ class DataStore {
     return true;
   }
 
-  loginAsUser(user: User): void {
-    setItem(STORAGE_KEYS.CURRENT_USER, user);
-    setItem(STORAGE_KEYS.IS_AUTH, true);
-    this.addAuditLog(
-      'CREATE',
-      'AUTH',
-      user.id,
-      `User ${user.name} (${user.role}) berhasil masuk melalui Quick Login Demo.`
-    );
-  }
-
-  logout(): void {
-    const currentUser = getItem<User | null>(STORAGE_KEYS.CURRENT_USER, null);
-    if (currentUser) {
-      this.addAuditLog(
-        'DELETE',
-        'AUTH',
-        currentUser.id,
-        `User ${currentUser.name} keluar dari sistem.`
-      );
-    }
-    setItem(STORAGE_KEYS.IS_AUTH, false);
-    setItem(STORAGE_KEYS.CURRENT_USER, null);
-  }
-
+  // -------------------------------------------------------------------------
   // Registers
+  // -------------------------------------------------------------------------
+
   getRegisters(): Register[] {
-    const regs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
-    const existingIds = new Set(regs.map((r) => r.id || r.code));
-    let hasNew = false;
-    const merged = [...regs];
-
-    INITIAL_REGISTERS.forEach((initR) => {
-      if (!existingIds.has(initR.id) && !existingIds.has(initR.code)) {
-        merged.push(initR);
-        hasNew = true;
-      }
-    });
-
-    if (hasNew) {
-      setItem(STORAGE_KEYS.REGISTERS, merged);
-    }
-
-    return merged.sort((a, b) => a.displayOrder - b.displayOrder);
+    return [...this.registers].sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   getRegisterByCode(code: string): Register | undefined {
-    return this.getRegisters().find((r) => r.code === code || r.id === code);
+    return this.registers.find((r) => r.code === code || r.id === code);
   }
 
   updateRegister(codeOrId: string, updatedData: Partial<Register>): boolean {
-    const regs = this.getRegisters();
-    const idx = regs.findIndex((r) => r.code === codeOrId || r.id === codeOrId);
+    const idx = this.registers.findIndex(
+      (r) => r.code === codeOrId || r.id === codeOrId
+    );
     if (idx === -1) return false;
 
-    const oldReg = regs[idx];
+    const oldReg = this.registers[idx];
     const updatedReg: Register = {
       ...oldReg,
       ...updatedData,
@@ -289,11 +593,10 @@ class DataStore {
       code: updatedData.code ? updatedData.code.trim().toUpperCase() : oldReg.code,
     };
 
-    regs[idx] = updatedReg;
-    setItem(STORAGE_KEYS.REGISTERS, regs);
+    this.registers[idx] = updatedReg;
+    notifyListeners();
 
-    // Sync register change to Supabase
-    syncRegisterToSupabase(updatedReg);
+    this.persistWrite(syncRegisterToSupabase(updatedReg), 'data register');
 
     this.addAuditLog(
       'UPDATE',
@@ -302,7 +605,6 @@ class DataStore {
       `Mengubah nama/detail register ${updatedReg.code}: "${oldReg.name}" -> "${updatedReg.name}"`
     );
 
-    notifyListeners();
     return true;
   }
 
@@ -312,11 +614,9 @@ class DataStore {
     category?: 'B1-B19' | 'Register Tambahan';
     description?: string;
   }): { success: boolean; register?: Register; message?: string } {
-    const regs = this.getRegisters();
-
     let code = newRegData.code?.trim().toUpperCase();
     if (!code) {
-      const rCodes = regs
+      const rCodes = this.registers
         .map((r) => r.code)
         .filter((c) => /^R\d+$/i.test(c))
         .map((c) => parseInt(c.replace(/^R/i, ''), 10))
@@ -326,7 +626,7 @@ class DataStore {
       code = `R${maxR + 1}`;
     }
 
-    if (regs.some((r) => r.code === code || r.id === code)) {
+    if (this.registers.some((r) => r.code === code || r.id === code)) {
       return {
         success: false,
         message: `Kode register "${code}" sudah ada dalam sistem! Gunakan kode lain (misal R38, R39).`,
@@ -335,33 +635,30 @@ class DataStore {
 
     const newReg: Register = {
       id: code,
-      code: code,
+      code,
       name: newRegData.name.trim(),
       category: newRegData.category || 'Register Tambahan',
       description: newRegData.description?.trim() || undefined,
-      displayOrder: regs.length + 1,
+      displayOrder: this.registers.length + 1,
       isActive: true,
     };
 
-    regs.push(newReg);
-    setItem(STORAGE_KEYS.REGISTERS, regs);
+    const newFields: RegisterField[] = buildDefaultFields(code).map((f, idx) => ({
+      ...f,
+      displayOrder: idx + 1,
+    }));
 
-    // Default initial fields for this new register
-    const newFields: RegisterField[] = [
-      { id: `f_${code}_1`, registerId: code, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${code}_2`, registerId: code, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${code}_3`, registerId: code, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${code}_4`, registerId: code, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${code}_5`, registerId: code, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-    ];
+    this.registers.push(newReg);
+    this.fields.push(...newFields);
+    notifyListeners();
 
-    const allFields = this.getAllFields();
-    const updatedFields = [...allFields, ...newFields];
-    setItem(STORAGE_KEYS.FIELDS, updatedFields);
-
-    // Sync register & new fields to Supabase
-    syncRegisterToSupabase(newReg);
-    syncFieldsToSupabase(newFields);
+    // Serialize: the register row must exist before its fields (FK).
+    this.persistWrite(
+      syncRegisterToSupabase(newReg).then((ok) =>
+        ok ? syncFieldsToSupabase(newFields) : false
+      ),
+      'register baru'
+    );
 
     this.addAuditLog(
       'CREATE',
@@ -370,18 +667,22 @@ class DataStore {
       `Menambahkan buku register baru [${code}]: "${newReg.name}"`
     );
 
-    notifyListeners();
     return { success: true, register: newReg };
   }
 
   deleteRegister(codeOrId: string): boolean {
-    const regs = this.getRegisters();
-    const idx = regs.findIndex((r) => r.code === codeOrId || r.id === codeOrId);
-    if (idx === -1) return false;
+    const reg = this.registers.find((r) => r.code === codeOrId || r.id === codeOrId);
+    if (!reg) return false;
 
-    const reg = regs[idx];
-    regs.splice(idx, 1);
-    setItem(STORAGE_KEYS.REGISTERS, regs);
+    this.registers = this.registers.filter((r) => r.id !== reg.id);
+    this.fields = this.fields.filter((f) => f.registerId !== reg.id);
+    this.records = this.records.filter((r) => r.registerId !== reg.id);
+    notifyListeners();
+
+    // Fields cascade in the DB, but delete them explicitly for older schemas.
+    this.persistWrite(deleteRecordsForRegisterFromSupabase(reg.id), 'data register');
+    this.persistWrite(deleteFieldsForRegisterFromSupabase(reg.id), 'kolom register');
+    this.persistWrite(deleteRegisterFromSupabase(reg.id), 'penghapusan register');
 
     this.addAuditLog(
       'DELETE',
@@ -390,64 +691,35 @@ class DataStore {
       `Menghapus buku register [${reg.code}]: "${reg.name}"`
     );
 
-    notifyListeners();
     return true;
   }
 
-  // Fields
+  // -------------------------------------------------------------------------
+  // Fields / columns
+  // -------------------------------------------------------------------------
+
+  getAllFields(): RegisterField[] {
+    return [...this.fields];
+  }
+
   getFieldsByRegisterId(registerId: string): RegisterField[] {
-    const allFields = this.getAllFields();
-    const found = allFields
+    const found = this.fields
       .filter((f) => f.registerId === registerId && f.isActive)
       .sort((a, b) => a.displayOrder - b.displayOrder);
 
     if (found.length > 0) return found;
 
-    // Check if initial fields has default fields for this register
-    const initFound = INITIAL_FIELDS.filter((f) => f.registerId === registerId && f.isActive);
-    if (initFound.length > 0) return initFound;
+    const bundled = INITIAL_FIELDS.filter(
+      (f) => f.registerId === registerId && f.isActive
+    );
+    if (bundled.length > 0) return [...bundled].sort((a, b) => a.displayOrder - b.displayOrder);
 
-    // Default generic fields for any of the 37 registers if specific ones are not defined
-    return [
-      { id: `f_${registerId}_1`, registerId, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${registerId}_2`, registerId, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${registerId}_3`, registerId, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${registerId}_4`, registerId, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${registerId}_5`, registerId, fieldKey: 'uraian', fieldLabel: 'URAIAN / KASUS / PERKARA', fieldType: 'text', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-      { id: `f_${registerId}_6`, registerId, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 6, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-    ];
-  }
-
-  getAllFields(): RegisterField[] {
-    const stored = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
-    const storedIds = new Set(stored.map((f) => f.id));
-    let hasNew = false;
-    const merged = [...stored];
-
-    INITIAL_FIELDS.forEach((initF) => {
-      if (!storedIds.has(initF.id)) {
-        merged.push(initF);
-        hasNew = true;
-      }
-    });
-
-    if (hasNew) {
-      setItem(STORAGE_KEYS.FIELDS, merged);
-    }
-
-    return merged;
+    return buildDefaultFields(registerId);
   }
 
   saveFieldsForRegister(registerId: string, fields: RegisterField[]): void {
-    const allFields = this.getAllFields();
-    
-    // Find old fields for this register to detect deletions
-    const oldRegFields = allFields.filter((f) => f.registerId === registerId);
+    const oldRegFields = this.fields.filter((f) => f.registerId === registerId);
 
-    // Keep fields of other registers
-    const otherFields = allFields.filter((f) => f.registerId !== registerId);
-
-    // Normalize display orders sequentially 1..N & clean groupHeader
     const normalized = fields.map((f, idx) => ({
       ...f,
       registerId,
@@ -455,19 +727,19 @@ class DataStore {
       groupHeader: f.groupHeader ? f.groupHeader.trim() : undefined,
     }));
 
-    // Detect deleted fields and remove them from Supabase
     const newIds = new Set(normalized.map((f) => f.id));
-    for (const oldF of oldRegFields) {
-      if (!newIds.has(oldF.id)) {
-        deleteFieldFromSupabase(oldF.id);
-      }
-    }
+    const removed = oldRegFields.filter((f) => !newIds.has(f.id));
 
-    const updated = [...otherFields, ...normalized];
-    setItem(STORAGE_KEYS.FIELDS, updated);
+    this.fields = [
+      ...this.fields.filter((f) => f.registerId !== registerId),
+      ...normalized,
+    ];
+    notifyListeners();
 
-    // Sync updated columns/fields to Supabase
-    syncFieldsToSupabase(normalized);
+    this.persistWrite(syncFieldsToSupabase(normalized), 'struktur kolom');
+    removed.forEach((f) => {
+      this.persistWrite(deleteFieldFromSupabase(f.id), 'penghapusan kolom');
+    });
 
     this.addAuditLog(
       'REKAP_CONFIG',
@@ -475,136 +747,104 @@ class DataStore {
       undefined,
       `Memperbarui struktur ${fields.length} kolom untuk Register ${registerId}`
     );
-
-    notifyListeners();
   }
 
   resetFieldsToDefault(registerId: string): RegisterField[] {
-    const defaultFields = INITIAL_FIELDS.filter((f) => f.registerId === registerId);
-    let targetFields: RegisterField[] = [];
-
-    if (defaultFields.length > 0) {
-      targetFields = defaultFields;
-    } else {
-      targetFields = [
-        { id: `f_${registerId}_1`, registerId, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-        { id: `f_${registerId}_2`, registerId, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-        { id: `f_${registerId}_3`, registerId, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-        { id: `f_${registerId}_4`, registerId, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-        { id: `f_${registerId}_5`, registerId, fieldKey: 'uraian', fieldLabel: 'URAIAN / KASUS / PERKARA', fieldType: 'text', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-        { id: `f_${registerId}_6`, registerId, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 6, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-      ];
-    }
+    const bundled = INITIAL_FIELDS.filter((f) => f.registerId === registerId);
+    const targetFields =
+      bundled.length > 0
+        ? [...bundled].sort((a, b) => a.displayOrder - b.displayOrder)
+        : buildDefaultFields(registerId);
 
     this.saveFieldsForRegister(registerId, targetFields);
     return targetFields;
   }
 
   addField(field: Omit<RegisterField, 'id'>): RegisterField {
-    const allFields = this.getAllFields();
     const newField: RegisterField = {
       ...field,
       id: `f_${field.registerId}_${Date.now()}`,
     };
-    allFields.push(newField);
-    setItem(STORAGE_KEYS.FIELDS, allFields);
 
-    // Sync new field to Supabase
-    syncFieldsToSupabase([newField]);
-
+    this.fields.push(newField);
     notifyListeners();
+
+    this.persistWrite(syncFieldsToSupabase([newField]), 'kolom baru');
     return newField;
   }
 
   updateField(updatedField: RegisterField): void {
-    const allFields = this.getAllFields();
-    const idx = allFields.findIndex((f) => f.id === updatedField.id);
-    if (idx !== -1) {
-      allFields[idx] = updatedField;
-      setItem(STORAGE_KEYS.FIELDS, allFields);
+    const idx = this.fields.findIndex((f) => f.id === updatedField.id);
+    if (idx === -1) return;
 
-      // Sync updated field to Supabase
-      syncFieldsToSupabase([updatedField]);
+    this.fields[idx] = updatedField;
+    notifyListeners();
 
-      notifyListeners();
-    }
+    this.persistWrite(syncFieldsToSupabase([updatedField]), 'kolom');
   }
 
   deleteField(fieldId: string): void {
-    const allFields = this.getAllFields();
-    let targetField: RegisterField | undefined;
-    const updated = allFields.map((f) => {
-      if (f.id === fieldId) {
-        targetField = { ...f, isActive: false };
-        return targetField;
-      }
-      return f;
-    });
-    setItem(STORAGE_KEYS.FIELDS, updated);
-
-    if (targetField) {
-      syncFieldsToSupabase([targetField]);
-    }
-    deleteFieldFromSupabase(fieldId);
-
+    this.fields = this.fields.filter((f) => f.id !== fieldId);
     notifyListeners();
+
+    this.persistWrite(deleteFieldFromSupabase(fieldId), 'penghapusan kolom');
   }
 
-  // Helper to find the main key field name for a register (e.g. 'no_lp', 'no_tahanan', etc.)
+  // -------------------------------------------------------------------------
+  // Records
+  // -------------------------------------------------------------------------
+
+  // Helper to find the main key field name for a register.
   getRegisterMainKeyField(registerCodeOrId: string): string {
     const reg = this.getRegisterByCode(registerCodeOrId);
     if (!reg) return 'no_lp';
     const fields = this.getFieldsByRegisterId(reg.id);
-    
-    // Explicit mappings for common registers
+
     if (reg.code === 'B1') return 'no_lp';
     if (reg.code === 'B2') return 'no_tahanan';
     if (reg.code === 'B3') return 'no_spdp';
     if (reg.code === 'B4') return 'no_surat';
     if (reg.code === 'B5') return 'no_penangkapan';
 
-    // Fallback: look for field starting with 'no_' that is not 'no_urut'
     const keyField = fields.find(
       (f) => f.fieldKey.startsWith('no_') && f.fieldKey !== 'no_urut'
     );
     if (keyField) return keyField.fieldKey;
 
-    // Fallback 2: first field that is not no_urut
     const nonSeq = fields.find((f) => f.fieldKey !== 'no_urut');
     return nonSeq ? nonSeq.fieldKey : 'no_urut';
   }
 
-  // Helper to extract formatted summary label & key value for parent reference dropdowns
   getRecordKeySummary(record: RecordItem): { keyVal: string; label: string } {
     const mainKeyField = this.getRegisterMainKeyField(record.registerId);
     const keyVal = String(
       record.values[mainKeyField] ||
-      record.values['no_lp'] ||
-      record.values['no_surat'] ||
-      record.values['no_spdp'] ||
-      record.values['no_urut'] ||
-      '-'
+        record.values['no_lp'] ||
+        record.values['no_surat'] ||
+        record.values['no_spdp'] ||
+        record.values['no_urut'] ||
+        '-'
     ).trim();
 
     const nameVal = String(
       record.values['pelapor'] ||
-      record.values['tersangka'] ||
-      record.values['korban'] ||
-      record.values['nama_pelapor'] ||
-      record.values['nama_tahanan'] ||
-      record.values['nama_tersangka'] ||
-      record.values['nama_terlapor'] ||
-      record.values['nama'] ||
-      ''
+        record.values['tersangka'] ||
+        record.values['korban'] ||
+        record.values['nama_pelapor'] ||
+        record.values['nama_tahanan'] ||
+        record.values['nama_tersangka'] ||
+        record.values['nama_terlapor'] ||
+        record.values['nama'] ||
+        ''
     ).trim();
 
     const caseVal = String(
       record.values['perkara'] ||
-      record.values['tindak_pidana'] ||
-      record.values['pasal'] ||
-      record.values['keperluan'] ||
-      record.values['keterangan'] ||
-      ''
+        record.values['tindak_pidana'] ||
+        record.values['pasal'] ||
+        record.values['keperluan'] ||
+        record.values['keterangan'] ||
+        ''
     ).trim();
 
     const shortCase = caseVal.length > 25 ? caseVal.slice(0, 25) + '...' : caseVal;
@@ -615,50 +855,42 @@ class DataStore {
     return { keyVal, label };
   }
 
-  // Records
   getAllRecords(): RecordItem[] {
-    const stored = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    const storedIds = new Set(stored.map((r) => r.id));
-    let hasNew = false;
-    const merged = [...stored];
-
-    INITIAL_RECORDS.forEach((initR) => {
-      if (!storedIds.has(initR.id)) {
-        merged.push(initR);
-        hasNew = true;
-      }
-    });
-
-    if (hasNew) {
-      setItem(STORAGE_KEYS.RECORDS, merged);
-    }
-
-    return merged;
+    return [...this.records];
   }
 
   getRecords(registerId: string): RecordItem[] {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    return allRecords
+    return this.records
       .filter((r) => r.registerId === registerId && !r.deletedAt)
       .sort((a, b) => {
-        const seqA = a.values?._sequence_number ?? parseInt(String(a.values?.no_urut || '0'), 10) ?? 0;
-        const seqB = b.values?._sequence_number ?? parseInt(String(b.values?.no_urut || '0'), 10) ?? 0;
-        if (seqA !== seqB) {
-          return seqA - seqB; // Smallest number first (001, 002, 003...)
-        }
+        const seqA =
+          a.values?._sequence_number ??
+          parseInt(String(a.values?.no_urut || '0'), 10) ??
+          0;
+        const seqB =
+          b.values?._sequence_number ??
+          parseInt(String(b.values?.no_urut || '0'), 10) ??
+          0;
+        if (seqA !== seqB) return seqA - seqB;
         return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
       });
   }
 
-  // Sequence Counter Management
-  getRegisterNextSequenceNumber(registerId: string): { nextNum: number; formatted: string } {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    // Scan only active non-deleted records for this register
-    const activeRegRecords = allRecords.filter((r) => r.registerId === registerId && !r.deletedAt);
+  getRecordById(recordId: string): RecordItem | undefined {
+    return this.records.find((r) => r.id === recordId && !r.deletedAt);
+  }
+
+  // Sequence counter management (gap filling, smallest available number first)
+  getRegisterNextSequenceNumber(registerId: string): {
+    nextNum: number;
+    formatted: string;
+  } {
+    const activeRegRecords = this.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
 
     const usedSeqNums = new Set<number>();
     let minVal = Infinity;
-    let maxVal = 0;
 
     activeRegRecords.forEach((rec) => {
       const rawSeq = rec.values?._sequence_number;
@@ -670,19 +902,14 @@ class DataStore {
 
       if (parsed && !isNaN(parsed) && parsed > 0) {
         usedSeqNums.add(parsed);
-        if (parsed > maxVal) maxVal = parsed;
         if (parsed < minVal) minVal = parsed;
       }
     });
 
     if (usedSeqNums.size === 0) {
-      return {
-        nextNum: 1,
-        formatted: formatSequenceNumber(1),
-      };
+      return { nextNum: 1, formatted: formatSequenceNumber(1) };
     }
 
-    // Find the first available unused gap number starting from 1 (or minVal if minVal > 10)
     const startNum = minVal > 10 ? minVal : 1;
     let candidate = startNum;
 
@@ -690,60 +917,51 @@ class DataStore {
       candidate++;
     }
 
-    return {
-      nextNum: candidate,
-      formatted: formatSequenceNumber(candidate),
-    };
-  }
-
-  getRecordById(recordId: string): RecordItem | undefined {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    return allRecords.find((r) => r.id === recordId && !r.deletedAt);
+    return { nextNum: candidate, formatted: formatSequenceNumber(candidate) };
   }
 
   createRecord(registerId: string, values: Record<string, any>): RecordItem {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
 
-    // Scan all existing active records for this register
-    const activeRegRecords = allRecords.filter((r) => r.registerId === registerId && !r.deletedAt);
-    
-    let maxVal = 0;
+    const activeRegRecords = this.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
+
     const existingNoUruts = new Set<string>();
     const existingSeqNums = new Set<number>();
 
     activeRegRecords.forEach((rec) => {
       const seq = rec.values?._sequence_number;
       const noUrutStr = rec.values?.no_urut ? String(rec.values.no_urut).trim() : '';
-      
+
       if (typeof seq === 'number' && !isNaN(seq)) {
         existingSeqNums.add(seq);
-        if (seq > maxVal) maxVal = seq;
       }
       if (noUrutStr) {
         existingNoUruts.add(noUrutStr);
         const parsed = parseInt(noUrutStr, 10);
-        if (!isNaN(parsed)) {
-          existingSeqNums.add(parsed);
-          if (parsed > maxVal) maxVal = parsed;
-        }
+        if (!isNaN(parsed)) existingSeqNums.add(parsed);
       }
     });
 
     const nextSeqInfo = this.getRegisterNextSequenceNumber(registerId);
-    let defaultNextNum = nextSeqInfo.nextNum;
+    let assignedSeqNum = values._sequence_number
+      ? Number(values._sequence_number)
+      : nextSeqInfo.nextNum;
+    let assignedNoUrut =
+      values.no_urut && String(values.no_urut).trim() !== ''
+        ? formatSequenceNumber(values.no_urut)
+        : formatSequenceNumber(assignedSeqNum);
 
-    let assignedSeqNum = values._sequence_number ? Number(values._sequence_number) : defaultNextNum;
-    let assignedNoUrut = values.no_urut && String(values.no_urut).trim() !== ''
-      ? formatSequenceNumber(values.no_urut)
-      : formatSequenceNumber(assignedSeqNum);
-
-    // ANTI-DUPLICATE RULE: If assigned sequence number or no_urut ALREADY EXISTS in another active record, auto-increment to next available unused gap!
+    // Anti-duplicate rule: bump to the next free number if taken.
     if (existingSeqNums.has(assignedSeqNum) || existingNoUruts.has(assignedNoUrut)) {
       let candidate = assignedSeqNum + 1;
-      while (existingSeqNums.has(candidate) || existingNoUruts.has(formatSequenceNumber(candidate))) {
+      while (
+        existingSeqNums.has(candidate) ||
+        existingNoUruts.has(formatSequenceNumber(candidate))
+      ) {
         candidate++;
       }
       assignedSeqNum = candidate;
@@ -763,13 +981,10 @@ class DataStore {
       _refKeyValue: refKeyValue,
     };
 
-    // Store updated sequence counter
-    const sequences = getItem<Record<string, number>>(STORAGE_KEYS.SEQUENCES, {});
-    sequences[registerId] = Math.max(sequences[registerId] || 0, assignedSeqNum);
-    setItem(STORAGE_KEYS.SEQUENCES, sequences);
-
     const newRecord: RecordItem = {
-      id: `rec_${registerId.toLowerCase()}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      id: `rec_${registerId.toLowerCase()}_${Date.now()}_${Math.random()
+        .toString(36)
+        .substring(2, 6)}`,
       registerId,
       values: finalValues,
       createdBy: userName,
@@ -782,51 +997,57 @@ class DataStore {
       _synced: true,
     };
 
-    allRecords.unshift(newRecord);
-    setItem(STORAGE_KEYS.RECORDS, allRecords);
+    this.records.unshift(newRecord);
+    notifyListeners();
 
-    // Sync to Supabase automatically
-    syncRecordToSupabase(newRecord);
+    this.persistWrite(syncRecordToSupabase(newRecord), 'data register');
 
-    // Audit log
     const reg = this.getRegisterByCode(registerId);
     this.addAuditLog(
       'CREATE',
       reg?.code || registerId,
       newRecord.id,
-      `Membuat data baru (No. Urut: ${finalValues.no_urut}) pada ${reg?.name || registerId}`
+      `Membuat data baru (No. Urut: ${finalValues.no_urut}) pada ${
+        reg?.name || registerId
+      }`
     );
 
-    notifyListeners();
     return newRecord;
   }
 
   updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    const idx = allRecords.findIndex((r) => r.id === recordId);
+    const idx = this.records.findIndex((r) => r.id === recordId);
     if (idx === -1) return undefined;
 
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
-    const oldRec = allRecords[idx];
+    const oldRec = this.records[idx];
 
-    // RULE 5: NOMOR TIDAK BOLEH BERUBAH SAAT EDIT!
-    // Lock no_urut and _sequence_number to their initial creation values
-    const lockedNoUrut = oldRec.values.no_urut || formatSequenceNumber(oldRec.values._sequence_number || 1);
-    const lockedSeqNum = oldRec.values._sequence_number || parseInt(String(lockedNoUrut), 10) || 1;
+    // Nomor urut is locked: it must never change during an edit.
+    const lockedNoUrut =
+      oldRec.values.no_urut ||
+      formatSequenceNumber(oldRec.values._sequence_number || 1);
+    const lockedSeqNum =
+      oldRec.values._sequence_number || parseInt(String(lockedNoUrut), 10) || 1;
 
-    const refRegisterCode = values._refRegisterCode ?? oldRec.refRegisterCode ?? oldRec.values._refRegisterCode ?? '';
-    const refRecordId = values._refRecordId ?? oldRec.refRecordId ?? oldRec.values._refRecordId ?? '';
-    const refKeyValue = values._refKeyValue ?? oldRec.refKeyValue ?? oldRec.values._refKeyValue ?? '';
+    const refRegisterCode =
+      values._refRegisterCode ??
+      oldRec.refRegisterCode ??
+      oldRec.values._refRegisterCode ??
+      '';
+    const refRecordId =
+      values._refRecordId ?? oldRec.refRecordId ?? oldRec.values._refRecordId ?? '';
+    const refKeyValue =
+      values._refKeyValue ?? oldRec.refKeyValue ?? oldRec.values._refKeyValue ?? '';
 
     const updatedRecord: RecordItem = {
       ...oldRec,
       values: {
         ...oldRec.values,
         ...values,
-        no_urut: lockedNoUrut, // Locked permanently
-        _sequence_number: lockedSeqNum, // Locked permanently
+        no_urut: lockedNoUrut,
+        _sequence_number: lockedSeqNum,
         _refRegisterCode: refRegisterCode,
         _refRecordId: refRecordId,
         _refKeyValue: refKeyValue,
@@ -839,27 +1060,26 @@ class DataStore {
       _synced: true,
     };
 
-    allRecords[idx] = updatedRecord;
-    setItem(STORAGE_KEYS.RECORDS, allRecords);
+    this.records[idx] = updatedRecord;
+    notifyListeners();
 
-    // Sync to Supabase automatically
-    syncRecordToSupabase(updatedRecord);
+    this.persistWrite(syncRecordToSupabase(updatedRecord), 'perubahan data register');
 
     const reg = this.getRegisterByCode(oldRec.registerId);
     this.addAuditLog(
       'UPDATE',
       reg?.code || oldRec.registerId,
       recordId,
-      `Mengubah data (No. Urut: ${lockedNoUrut}) pada ${reg?.name || oldRec.registerId}`
+      `Mengubah data (No. Urut: ${lockedNoUrut}) pada ${
+        reg?.name || oldRec.registerId
+      }`
     );
 
-    notifyListeners();
     return updatedRecord;
   }
 
   deleteRecord(recordId: string): boolean {
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-    const targetRec = allRecords.find((r) => String(r.id) === String(recordId));
+    const targetRec = this.records.find((r) => String(r.id) === String(recordId));
     if (!targetRec) {
       console.warn('Record ID not found for deletion:', recordId);
       return false;
@@ -871,66 +1091,69 @@ class DataStore {
       return false;
     }
 
-    // 1. Remove from local active records array (Hard Delete locally)
-    const activeRecords = allRecords.filter((r) => String(r.id) !== String(recordId));
-    setItem(STORAGE_KEYS.RECORDS, activeRecords);
+    this.records = this.records.filter((r) => String(r.id) !== String(recordId));
+    notifyListeners();
 
-    // 2. Execute Hard Delete in Supabase SQL Database
-    deleteRecordFromSupabase(recordId);
+    this.persistWrite(deleteRecordFromSupabase(recordId), 'penghapusan data register');
 
-    // 4. Record Audit Log
-    const reg = this.getRegisterByCode(targetRec.registerId) || this.getRegisters().find((r) => r.id === targetRec.registerId);
+    const reg =
+      this.getRegisterByCode(targetRec.registerId) ||
+      this.registers.find((r) => r.id === targetRec.registerId);
     this.addAuditLog(
       'DELETE',
       reg?.code || targetRec.registerId,
       recordId,
-      `Admin ${user.name} menghapus data (No. Urut: ${targetRec.values?.no_urut || '-'}) pada ${reg?.name || targetRec.registerId}`
+      `Admin ${user.name} menghapus data (No. Urut: ${
+        targetRec.values?.no_urut || '-'
+      }) pada ${reg?.name || targetRec.registerId}`
     );
 
-    notifyListeners();
     return true;
   }
 
-  // Rekap Configuration
+  // -------------------------------------------------------------------------
+  // Rekap configuration
+  // -------------------------------------------------------------------------
+
   getRekapConfigs(): RekapColumnConfig[] {
-    const configs = getItem<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, INITIAL_REKAP_CONFIGS);
-    return configs
+    return this.rekapConfigs
       .filter((c) => c.isActive)
       .sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   getAllRekapConfigs(): RekapColumnConfig[] {
-    const stored = getItem<RekapColumnConfig[]>(STORAGE_KEYS.REKAP_CONFIGS, INITIAL_REKAP_CONFIGS);
-    const storedIds = new Set(stored.map((c) => c.id));
-    let hasNew = false;
-    const merged = [...stored];
-
-    INITIAL_REKAP_CONFIGS.forEach((initC) => {
-      if (!storedIds.has(initC.id)) {
-        merged.push(initC);
-        hasNew = true;
-      }
-    });
-
-    if (hasNew) {
-      setItem(STORAGE_KEYS.REKAP_CONFIGS, merged);
-    }
-
-    return merged;
+    return [...this.rekapConfigs];
   }
 
   saveRekapConfigs(configs: RekapColumnConfig[]): void {
-    setItem(STORAGE_KEYS.REKAP_CONFIGS, configs);
-    this.addAuditLog('REKAP_CONFIG', 'REKAP', undefined, 'Memperbarui konfigurasi kolom rekap dinamis');
+    const newIds = new Set(configs.map((c) => c.id));
+    const removed = this.rekapConfigs.filter((c) => !newIds.has(c.id));
+
+    this.rekapConfigs = configs;
+    notifyListeners();
+
+    this.persistWrite(syncRekapConfigsToSupabase(configs), 'konfigurasi rekap');
+    removed.forEach((c) => {
+      this.persistWrite(deleteRekapConfigFromSupabase(c.id), 'penghapusan kolom rekap');
+    });
+
+    this.addAuditLog(
+      'REKAP_CONFIG',
+      'REKAP',
+      undefined,
+      'Memperbarui konfigurasi kolom rekap dinamis'
+    );
   }
 
   resetRekapConfigsToDefault(): RekapColumnConfig[] {
-    setItem(STORAGE_KEYS.REKAP_CONFIGS, INITIAL_REKAP_CONFIGS);
-    this.addAuditLog('REKAP_CONFIG', 'REKAP', undefined, 'Mengembalikan konfigurasi rekapitulasi ke default official');
+    this.saveRekapConfigs(INITIAL_REKAP_CONFIGS);
     return INITIAL_REKAP_CONFIGS;
   }
 
-  // Generate dynamic rekap data table matrix aligned by continuous case linkages (direct reference)
+  // -------------------------------------------------------------------------
+  // Rekap matrix (unchanged business rules, cache-backed)
+  // -------------------------------------------------------------------------
+
   getDynamicRekapMatrix(): {
     columns: RekapColumnConfig[];
     rows: Array<Record<string, string>>;
@@ -941,14 +1164,11 @@ class DataStore {
       return { columns: [], rows: [], maxRows: 0 };
     }
 
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS)
-      .filter((r) => !r.deletedAt);
+    const allRecords = this.records.filter((r) => !r.deletedAt);
 
-    // Map record.id -> record object
     const recordMap = new Map<string, RecordItem>();
     allRecords.forEach((r) => recordMap.set(String(r.id), r));
 
-    // Map register code/id -> active records
     const registerRecordsMap: Record<string, RecordItem[]> = {};
     const allRegisters = this.getRegisters();
     allRegisters.forEach((reg) => {
@@ -957,25 +1177,33 @@ class DataStore {
       registerRecordsMap[reg.code] = recs;
     });
 
-    // Build graph adjacency list
     const adj = new Map<string, Set<string>>();
     allRecords.forEach((r) => adj.set(String(r.id), new Set()));
 
     // 1. Edges from explicit refRecordId
     allRecords.forEach((rec) => {
       const recId = String(rec.id);
-      const refRecId = rec.refRecordId || rec.values?._refRecordId ? String(rec.refRecordId || rec.values?._refRecordId).trim() : '';
+      const refRecId =
+        rec.refRecordId || rec.values?._refRecordId
+          ? String(rec.refRecordId || rec.values?._refRecordId).trim()
+          : '';
       if (refRecId && recordMap.has(refRecId) && refRecId !== recId) {
         adj.get(recId)?.add(refRecId);
         adj.get(refRecId)?.add(recId);
       }
     });
 
-    // 2. Edges from refRegisterCode + refKeyValue (for records without explicit matching refRecordId or imported data)
+    // 2. Edges from refRegisterCode + refKeyValue
     allRecords.forEach((rec) => {
       const recId = String(rec.id);
-      const refRegCode = rec.refRegisterCode || rec.values?._refRegisterCode ? String(rec.refRegisterCode || rec.values?._refRegisterCode).trim() : '';
-      const refKeyVal = rec.refKeyValue || rec.values?._refKeyValue ? String(rec.refKeyValue || rec.values?._refKeyValue).toLowerCase().trim() : '';
+      const refRegCode =
+        rec.refRegisterCode || rec.values?._refRegisterCode
+          ? String(rec.refRegisterCode || rec.values?._refRegisterCode).trim()
+          : '';
+      const refKeyVal =
+        rec.refKeyValue || rec.values?._refKeyValue
+          ? String(rec.refKeyValue || rec.values?._refKeyValue).toLowerCase().trim()
+          : '';
 
       if (refRegCode && refKeyVal && refKeyVal !== '-') {
         const targetRecs = registerRecordsMap[refRegCode] || [];
@@ -985,11 +1213,15 @@ class DataStore {
 
           const summary = this.getRecordKeySummary(tRec);
           const tKeyVal = summary.keyVal.toLowerCase().trim();
-          const tNoUrut = String(tRec.values?.no_urut || '').toLowerCase().trim();
+          const tNoUrut = String(tRec.values?.no_urut || '')
+            .toLowerCase()
+            .trim();
           const tSeqNum = String(tRec.values?._sequence_number || '').trim();
 
           const mainKeyField = this.getRegisterMainKeyField(tRec.registerId);
-          const tMainVal = String(tRec.values?.[mainKeyField] || '').toLowerCase().trim();
+          const tMainVal = String(tRec.values?.[mainKeyField] || '')
+            .toLowerCase()
+            .trim();
 
           if (
             tKeyVal === refKeyVal ||
@@ -1004,7 +1236,7 @@ class DataStore {
       }
     });
 
-    // 3. Edges from shared non-empty no_lp (Police Report Number)
+    // 3. Edges from shared non-empty no_lp
     const lpGroups = new Map<string, string[]>();
     allRecords.forEach((rec) => {
       const lp = rec.values?.no_lp;
@@ -1028,7 +1260,7 @@ class DataStore {
       }
     });
 
-    // 4. Find Connected Components via BFS
+    // 4. Connected components via BFS
     const visited = new Set<string>();
     const components: RecordItem[][] = [];
 
@@ -1059,59 +1291,47 @@ class DataStore {
       components.push(comp);
     });
 
-    // 5. Order components
+    // 5. Order components by register order, then sequence, then date
     const regOrderMap: Record<string, number> = {};
     allRegisters.forEach((reg) => {
       regOrderMap[reg.id] = reg.displayOrder;
       regOrderMap[reg.code] = reg.displayOrder;
     });
 
+    const minComponentKey = (comp: RecordItem[]) => {
+      let minRegOrder = 999;
+      let minSeq = 999999;
+      let minDate = '9999-99-99';
+
+      comp.forEach((r) => {
+        const rOrder = regOrderMap[r.registerId] || 99;
+        const seq =
+          r.values?._sequence_number ??
+          parseInt(String(r.values?.no_urut || '0'), 10) ??
+          999999;
+        const date = r.createdAt || '';
+
+        if (rOrder < minRegOrder) {
+          minRegOrder = rOrder;
+          minSeq = seq;
+          minDate = date;
+        } else if (rOrder === minRegOrder) {
+          if (seq < minSeq) {
+            minSeq = seq;
+            minDate = date;
+          }
+        }
+      });
+
+      return { minRegOrder, minSeq, minDate };
+    };
+
     components.sort((compA, compB) => {
-      let minRegOrderA = 999;
-      let minSeqA = 999999;
-      let minDateA = '9999-99-99';
-
-      compA.forEach((r) => {
-        const rOrder = regOrderMap[r.registerId] || 99;
-        const seq = r.values?._sequence_number ?? parseInt(String(r.values?.no_urut || '0'), 10) ?? 999999;
-        const date = r.createdAt || '';
-
-        if (rOrder < minRegOrderA) {
-          minRegOrderA = rOrder;
-          minSeqA = seq;
-          minDateA = date;
-        } else if (rOrder === minRegOrderA) {
-          if (seq < minSeqA) {
-            minSeqA = seq;
-            minDateA = date;
-          }
-        }
-      });
-
-      let minRegOrderB = 999;
-      let minSeqB = 999999;
-      let minDateB = '9999-99-99';
-
-      compB.forEach((r) => {
-        const rOrder = regOrderMap[r.registerId] || 99;
-        const seq = r.values?._sequence_number ?? parseInt(String(r.values?.no_urut || '0'), 10) ?? 999999;
-        const date = r.createdAt || '';
-
-        if (rOrder < minRegOrderB) {
-          minRegOrderB = rOrder;
-          minSeqB = seq;
-          minDateB = date;
-        } else if (rOrder === minRegOrderB) {
-          if (seq < minSeqB) {
-            minSeqB = seq;
-            minDateB = date;
-          }
-        }
-      });
-
-      if (minRegOrderA !== minRegOrderB) return minRegOrderA - minRegOrderB;
-      if (minSeqA !== minSeqB) return minSeqA - minSeqB;
-      return minDateA.localeCompare(minDateB);
+      const a = minComponentKey(compA);
+      const b = minComponentKey(compB);
+      if (a.minRegOrder !== b.minRegOrder) return a.minRegOrder - b.minRegOrder;
+      if (a.minSeq !== b.minSeq) return a.minSeq - b.minSeq;
+      return a.minDate.localeCompare(b.minDate);
     });
 
     // 6. Output matrix rows
@@ -1121,7 +1341,9 @@ class DataStore {
       let hasData = false;
 
       columns.forEach((col) => {
-        const matchingRecs = comp.filter((r) => r.registerId === col.sourceRegisterId);
+        const matchingRecs = comp.filter(
+          (r) => r.registerId === col.sourceRegisterId
+        );
 
         if (matchingRecs.length > 0) {
           const vals = matchingRecs
@@ -1139,31 +1361,30 @@ class DataStore {
         }
       });
 
-      if (hasData) {
-        rows.push(rowObj);
-      }
+      if (hasData) rows.push(rowObj);
     });
 
     return { columns, rows, maxRows: rows.length };
   }
 
-  // Global Search / Resume across all 37 registers!
+  // -------------------------------------------------------------------------
+  // Global search
+  // -------------------------------------------------------------------------
+
   searchGlobal(query: string): SearchResult[] {
     if (!query || query.trim().length === 0) return [];
 
     const q = query.toLowerCase().trim();
-    const registers = this.getRegisters();
-    const allFields = this.getAllFields();
-    const allRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-
     const results: SearchResult[] = [];
 
-    allRecords.forEach((rec) => {
+    this.records.forEach((rec) => {
       if (rec.deletedAt) return;
-      const reg = registers.find((r) => r.id === rec.registerId);
+      const reg = this.registers.find((r) => r.id === rec.registerId);
       if (!reg || !reg.isActive) return;
 
-      const fields = allFields.filter((f) => f.registerId === rec.registerId && f.isActive);
+      const fields = this.fields.filter(
+        (f) => f.registerId === rec.registerId && f.isActive
+      );
 
       fields.forEach((field) => {
         const val = rec.values[field.fieldKey];
@@ -1187,10 +1408,14 @@ class DataStore {
     return results;
   }
 
-  // Audit Logs
+  // -------------------------------------------------------------------------
+  // Audit logs
+  // -------------------------------------------------------------------------
+
   getAuditLogs(): AuditLog[] {
-    const logs = getItem<AuditLog[]>(STORAGE_KEYS.AUDIT_LOGS, []);
-    return logs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+    return [...this.auditLogs].sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
   }
 
   addAuditLog(
@@ -1199,7 +1424,6 @@ class DataStore {
     recordId: string | undefined,
     details: string
   ): void {
-    const logs = getItem<AuditLog[]>(STORAGE_KEYS.AUDIT_LOGS, []);
     const user = this.getCurrentUser();
     const newLog: AuditLog = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -1212,494 +1436,101 @@ class DataStore {
       details,
       timestamp: new Date().toISOString(),
     };
-    logs.unshift(newLog);
-    // Keep last 500 logs
-    if (logs.length > 500) logs.length = 500;
-    setItem(STORAGE_KEYS.AUDIT_LOGS, logs);
 
-    // Sync Audit Log event across all accounts to Supabase automatically
-    syncAuditLogToSupabase(newLog);
-  }
-
-  // Data Reset to Default (useful for POC reset)
-  resetToDefaultData(): void {
-    localStorage.removeItem(STORAGE_KEYS.REGISTERS);
-    localStorage.removeItem(STORAGE_KEYS.FIELDS);
-    localStorage.removeItem(STORAGE_KEYS.RECORDS);
-    localStorage.removeItem(STORAGE_KEYS.REKAP_CONFIGS);
-    localStorage.removeItem(STORAGE_KEYS.AUDIT_LOGS);
-    localStorage.removeItem(STORAGE_KEYS.USERS);
-    localStorage.removeItem(STORAGE_KEYS.CURRENT_USER);
-    localStorage.removeItem(STORAGE_KEYS.IS_AUTH);
+    this.auditLogs.unshift(newLog);
+    if (this.auditLogs.length > 500) this.auditLogs.length = 500;
     notifyListeners();
+
+    this.persistWrite(syncAuditLogToSupabase(newLog), 'audit log');
   }
 
-  // Save current Local Storage state directly into src/data/initialData.ts so Publish builds inherit it
+  // -------------------------------------------------------------------------
+  // Maintenance / data transfer
+  // -------------------------------------------------------------------------
+
+  /** Re-fetch authoritative data from Supabase (no local database to reset). */
+  resetToDefaultData(): void {
+    void this.refresh();
+  }
+
+  /**
+   * Kept for UI compatibility. Under the Supabase-first design the current
+   * state already lives in Supabase, so this pushes any in-memory state back
+   * up and reports success.
+   */
   async saveCurrentDataAsInitialPreset(): Promise<{ success: boolean; message: string }> {
-    try {
-      const payload = {
-        users: this.getUsers(),
-        registers: this.getRegisters(),
-        fields: this.getAllFields(),
-        records: this.getAllRecords(),
-        rekapConfigs: this.getRekapConfigs(),
-      };
-
-      const res = await fetch('/api/save-initial-data', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (res.ok) {
-        const json = await res.json();
-        return {
-          success: true,
-          message: json.message || 'Berhasil menyimpan seluruh data & konfigurasi ke Kode Sumber Aplikasi!',
-        };
-      } else {
-        throw new Error('Gagal menyimpan ke server dev.');
-      }
-    } catch (err: any) {
-      console.error('Error saving initial data preset:', err);
+    if (!isSupabaseConfigured()) {
       return {
         success: false,
-        message: 'Gagal otomatis menyimpan ke source code.',
+        message: 'Supabase belum dikonfigurasi. Tidak ada database tujuan.',
+      };
+    }
+
+    try {
+      // Registers first: fields has a foreign key to registers.
+      const usersOk =
+        this.users.length === 0 ? true : await syncUsersToSupabase(this.users);
+      const registersOk =
+        this.registers.length === 0
+          ? true
+          : await syncRegistersToSupabase(this.registers);
+      const restOk = await Promise.all([
+        this.fields.length === 0 ? true : syncFieldsToSupabase(this.fields),
+        this.rekapConfigs.length === 0
+          ? true
+          : syncRekapConfigsToSupabase(this.rekapConfigs),
+        this.records.length === 0 ? true : syncRecordsToSupabase(this.records),
+      ]);
+
+      if (!usersOk || !registersOk || restOk.some((result) => !result)) {
+        return { success: false, message: 'Sebagian data gagal disimpan ke Supabase.' };
+      }
+
+      return {
+        success: true,
+        message: 'Seluruh data sudah tersimpan permanen di Supabase.',
+      };
+    } catch (err: any) {
+      console.error('Error saving data to Supabase:', err);
+      return {
+        success: false,
+        message: err?.message || 'Gagal menyimpan data ke Supabase.',
       };
     }
   }
 
-  private syncTimer: any = null;
-
-  async pollSupabaseData(): Promise<void> {
-    if (!isSupabaseConfigured()) return;
-
-    try {
-      const remoteRecords = await fetchRecordsFromSupabase();
-      if (remoteRecords && Array.isArray(remoteRecords)) {
-        // Extract system records (_sys_registers & _sys_fields)
-        const sysRegs = remoteRecords.filter((r) => r.registerId === '_sys_registers');
-        const sysFields = remoteRecords.filter((r) => r.registerId === '_sys_fields');
-        const userRecords = remoteRecords.filter(
-          (r) => r.registerId !== '_sys_registers' && r.registerId !== '_sys_fields'
-        );
-
-        // Reconcile system registers from records table
-        if (sysRegs.length > 0) {
-          const localRegs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
-          const regMap = new Map<string, Register>();
-          localRegs.forEach((r) => regMap.set(r.id, r));
-
-          let regChanged = false;
-          sysRegs.forEach((sr) => {
-            const sysReg = sr.values as unknown as Register;
-            if (sysReg && (sysReg.id || sysReg.code)) {
-              const regId = sysReg.id || sysReg.code;
-              const existing = regMap.get(regId) || regMap.get(sysReg.code);
-              if (
-                !existing ||
-                existing.name !== sysReg.name ||
-                existing.category !== sysReg.category ||
-                existing.isActive !== sysReg.isActive
-              ) {
-                regMap.set(regId, { ...existing, ...sysReg });
-                regChanged = true;
-              }
-            }
-          });
-
-          if (regChanged) {
-            const mergedRegs = Array.from(regMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-            setItem(STORAGE_KEYS.REGISTERS, mergedRegs);
-            notifyListeners();
-          }
-        }
-
-        // Reconcile system fields from records table
-        if (sysFields.length > 0) {
-          let currentFields = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
-          let fieldChanged = false;
-
-          // Track which registerIds have been updated via master snapshot
-          const handledRegIds = new Set<string>();
-
-          // 1. Process master register field snapshots (sys_regfields_<regId>) for atomic structure updates across devices
-          const masterSnaps = sysFields.filter(
-            (sf) => sf.id.startsWith('sys_regfields_') || (sf.values as any)?._is_master_fields
-          );
-
-          masterSnaps.forEach((sf) => {
-            const vals = sf.values as any;
-            if (vals && vals._is_master_fields && vals.registerId && Array.isArray(vals.fieldsList)) {
-              const regId = vals.registerId;
-              const remoteRegFields = (vals.fieldsList as RegisterField[]).map((f) => ({
-                ...f,
-                registerId: regId,
-                groupHeader: f.groupHeader ? f.groupHeader.trim() : undefined,
-              }));
-
-              handledRegIds.add(regId);
-
-              const currentLocalForReg = currentFields.filter((f) => f.registerId === regId);
-              const localStr = JSON.stringify(currentLocalForReg);
-              const remoteStr = JSON.stringify(remoteRegFields);
-
-              if (localStr !== remoteStr) {
-                const otherRegsFields = currentFields.filter((f) => f.registerId !== regId);
-                currentFields = [...otherRegsFields, ...remoteRegFields];
-                fieldChanged = true;
-              }
-            }
-          });
-
-          // 2. Process individual sys_field_ records ONLY for registers not handled by a master snapshot
-          const fieldMap = new Map<string, RegisterField>();
-          currentFields.forEach((f) => fieldMap.set(f.id, f));
-
-          sysFields.forEach((sf) => {
-            if (sf.id.startsWith('sys_regfields_')) return;
-            const sysField = sf.values as unknown as RegisterField;
-            if (sysField && sysField.id) {
-              const regId = sysField.registerId || sysField.id.split('_')[1];
-              if (regId && handledRegIds.has(regId)) return; // Skip if register was handled by master snapshot
-
-              const existing = fieldMap.get(sysField.id);
-              const normGroupHeader = sysField.groupHeader ? sysField.groupHeader.trim() : undefined;
-              if (
-                !existing ||
-                existing.fieldLabel !== sysField.fieldLabel ||
-                existing.fieldType !== sysField.fieldType ||
-                existing.displayOrder !== sysField.displayOrder ||
-                existing.isActive !== sysField.isActive ||
-                existing.groupHeader !== normGroupHeader
-              ) {
-                fieldMap.set(sysField.id, {
-                  ...existing,
-                  ...sysField,
-                  groupHeader: normGroupHeader,
-                });
-                fieldChanged = true;
-              }
-            }
-          });
-
-          if (fieldChanged) {
-            const mergedFields = Array.from(fieldMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-            setItem(STORAGE_KEYS.FIELDS, mergedFields);
-            notifyListeners();
-          }
-        }
-
-        const localRecords = getItem<RecordItem[]>(STORAGE_KEYS.RECORDS, INITIAL_RECORDS);
-
-        // Build remote map for user records
-        const remoteMap = new Map<string, RecordItem>();
-        userRecords.forEach((r) => {
-          if (!r.deletedAt) {
-            remoteMap.set(r.id, { ...r, _synced: true });
-          }
-        });
-
-        const mergedRecords: RecordItem[] = [];
-        let hasChange = false;
-
-        // Reconcile local records
-        for (const loc of localRecords) {
-          if (loc.deletedAt) {
-            hasChange = true;
-            continue; // Purge deleted
-          }
-
-          const rem = remoteMap.get(loc.id);
-          if (rem) {
-            // Record exists in both remote & local
-            const locTime = new Date(loc.updatedAt || loc.createdAt).getTime();
-            const remTime = new Date(rem.updatedAt || rem.createdAt).getTime();
-
-            if (remTime > locTime) {
-              mergedRecords.push({ ...rem, _synced: true });
-              hasChange = true;
-            } else {
-              mergedRecords.push({ ...loc, _synced: true });
-            }
-            remoteMap.delete(loc.id); // Handled
-          } else {
-            // Record is in local, but MISSING in remote!
-            if (loc._synced) {
-              // It was previously synced to Supabase, but now absent from Remote -> DELETED BY ANOTHER DEVICE!
-              hasChange = true;
-              // Do NOT push to mergedRecords, effectively removing it locally
-            } else {
-              // Record was created locally while offline -> Push to Supabase!
-              syncRecordToSupabase(loc);
-              mergedRecords.push({ ...loc, _synced: true });
-            }
-          }
-        }
-
-        // Add any new remote records created by other devices
-        for (const newRemote of remoteMap.values()) {
-          mergedRecords.push({ ...newRemote, _synced: true });
-          hasChange = true;
-        }
-
-        if (hasChange || mergedRecords.length !== localRecords.length) {
-          // AUTO-COLLISION RESOLUTION: Check for duplicate no_urut per register
-          const registerGroups: Record<string, RecordItem[]> = {};
-          mergedRecords.forEach((r) => {
-            if (!r.deletedAt) {
-              if (!registerGroups[r.registerId]) registerGroups[r.registerId] = [];
-              registerGroups[r.registerId].push(r);
-            }
-          });
-
-          let collisionFixed = false;
-          Object.keys(registerGroups).forEach((regId) => {
-            const items = registerGroups[regId];
-            const seenNoUrut = new Map<string, RecordItem>();
-            let highestSeq = 0;
-
-            items.forEach((item) => {
-              const seq = item.values?._sequence_number || parseInt(String(item.values?.no_urut || '0'), 10) || 0;
-              if (seq > highestSeq) highestSeq = seq;
-            });
-
-            // Sort by createdAt ascending
-            items.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-
-            items.forEach((item) => {
-              const noUrutStr = item.values?.no_urut ? String(item.values.no_urut).trim() : '';
-              if (!noUrutStr) return;
-
-              if (seenNoUrut.has(noUrutStr)) {
-                highestSeq++;
-                const newSeqNum = highestSeq;
-                const newNoUrut = formatSequenceNumber(newSeqNum);
-
-                item.values = {
-                  ...item.values,
-                  _sequence_number: newSeqNum,
-                  no_urut: newNoUrut,
-                };
-                item.updatedAt = new Date().toISOString();
-                item._synced = true;
-                collisionFixed = true;
-
-                seenNoUrut.set(newNoUrut, item);
-                syncRecordToSupabase(item);
-              } else {
-                seenNoUrut.set(noUrutStr, item);
-              }
-            });
-          });
-
-          if (collisionFixed) {
-            hasChange = true;
-          }
-
-          setItem(STORAGE_KEYS.RECORDS, mergedRecords);
-          notifyListeners();
-        }
-      }
-
-      const remoteLogs = await fetchAuditLogsFromSupabase();
-      if (remoteLogs && Array.isArray(remoteLogs)) {
-        const localLogs = getItem<AuditLog[]>(STORAGE_KEYS.AUDIT_LOGS, []);
-        if (remoteLogs.length !== localLogs.length) {
-          setItem(STORAGE_KEYS.AUDIT_LOGS, remoteLogs);
-          notifyListeners();
-        }
-      }
-
-      const remoteUsers = await fetchUsersFromSupabase();
-      if (remoteUsers && Array.isArray(remoteUsers) && remoteUsers.length > 0) {
-        const localUsers = getItem<User[]>(STORAGE_KEYS.USERS, INITIAL_USERS);
-        if (remoteUsers.length !== localUsers.length) {
-          setItem(STORAGE_KEYS.USERS, remoteUsers);
-          notifyListeners();
-        }
-      }
-
-      const remoteRegisters = await fetchRegistersFromSupabase();
-      if (remoteRegisters && Array.isArray(remoteRegisters) && remoteRegisters.length > 0) {
-        const localRegs = getItem<Register[]>(STORAGE_KEYS.REGISTERS, INITIAL_REGISTERS);
-        const regMap = new Map<string, Register>();
-        localRegs.forEach((r) => regMap.set(r.id, r));
-
-        let regChanged = false;
-        remoteRegisters.forEach((remReg) => {
-          const existing = regMap.get(remReg.id) || regMap.get(remReg.code);
-          if (
-            !existing ||
-            existing.name !== remReg.name ||
-            existing.category !== remReg.category ||
-            existing.isActive !== remReg.isActive
-          ) {
-            regMap.set(remReg.id, { ...existing, ...remReg });
-            regChanged = true;
-          }
-        });
-
-        if (regChanged) {
-          const mergedRegs = Array.from(regMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-          setItem(STORAGE_KEYS.REGISTERS, mergedRegs);
-          notifyListeners();
-        }
-      }
-
-      const remoteFields = await fetchFieldsFromSupabase();
-      if (remoteFields && Array.isArray(remoteFields) && remoteFields.length > 0) {
-        const localFields = getItem<RegisterField[]>(STORAGE_KEYS.FIELDS, INITIAL_FIELDS);
-        const fieldMap = new Map<string, RegisterField>();
-        localFields.forEach((f) => fieldMap.set(f.id, f));
-
-        let fieldChanged = false;
-        remoteFields.forEach((remField) => {
-          const existing = fieldMap.get(remField.id);
-          if (
-            !existing ||
-            existing.fieldLabel !== remField.fieldLabel ||
-            existing.fieldType !== remField.fieldType ||
-            existing.displayOrder !== remField.displayOrder ||
-            existing.isActive !== remField.isActive ||
-            existing.groupHeader !== remField.groupHeader
-          ) {
-            fieldMap.set(remField.id, { ...existing, ...remField });
-            fieldChanged = true;
-          }
-        });
-
-        if (fieldChanged) {
-          const mergedFields = Array.from(fieldMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-          setItem(STORAGE_KEYS.FIELDS, mergedFields);
-          notifyListeners();
-        }
-      }
-    } catch (e) {
-      console.warn('Poll Supabase data warning:', e);
-    }
-  }
-
-  setupAutoSyncListeners(): void {
-    if (typeof window === 'undefined') return;
-
-    if (!this.syncTimer) {
-      this.syncTimer = setInterval(() => {
-        this.pollSupabaseData();
-      }, 3000);
-    }
-
-    window.addEventListener('focus', () => {
-      this.pollSupabaseData();
-    });
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        this.pollSupabaseData();
-      }
-    });
-  }
-
-  // Initial sync and Realtime listener with Supabase
-  async initSupabaseSync(): Promise<void> {
-    if (!isSupabaseConfigured()) return;
+  /**
+   * Restore a full JSON backup by upserting it into Supabase and refreshing the
+   * cache. Used by Import/Export -> Restore Full Backup.
+   */
+  async importFullBackup(data: {
+    users?: User[];
+    registers?: Register[];
+    fields?: RegisterField[];
+    records?: RecordItem[];
+    rekapConfigs?: RekapColumnConfig[];
+  }): Promise<boolean> {
+    if (!isSupabaseConfigured()) return false;
 
     try {
-      this.setupAutoSyncListeners();
+      if (data.users) await syncUsersToSupabase(data.users);
+      if (data.registers) await syncRegistersToSupabase(data.registers);
+      if (data.fields) await syncFieldsToSupabase(data.fields);
+      if (data.records) await syncRecordsToSupabase(data.records);
+      if (data.rekapConfigs) await syncRekapConfigsToSupabase(data.rekapConfigs);
 
-      // 1. Fetch remote users and merge
-      const remoteUsers = await fetchUsersFromSupabase();
-      if (remoteUsers && remoteUsers.length > 0) {
-        setItem(STORAGE_KEYS.USERS, remoteUsers);
-      } else {
-        // Push initial users to remote
-        const localUsers = this.getUsers();
-        for (const u of localUsers) {
-          await syncUserToSupabase(u);
-        }
-      }
-
-      // 2. Fetch remote records
-      const remoteRecords = await fetchRecordsFromSupabase();
-      if (remoteRecords && Array.isArray(remoteRecords)) {
-        const userRecords = remoteRecords.filter(
-          (r) => r.registerId !== '_sys_registers' && r.registerId !== '_sys_fields'
-        );
-        if (userRecords.length > 0) {
-          setItem(STORAGE_KEYS.RECORDS, userRecords);
-        } else if (remoteRecords.length === 0) {
-          // Push local initial records to remote if table is completely empty on Supabase
-          const localRecords = this.getAllRecords();
-          for (const r of localRecords) {
-            await syncRecordToSupabase(r);
-          }
-        }
-      }
-
-      // 3. Fetch remote audit logs
-      const remoteLogs = await fetchAuditLogsFromSupabase();
-      if (remoteLogs && remoteLogs.length > 0) {
-        setItem(STORAGE_KEYS.AUDIT_LOGS, remoteLogs);
-      }
-
-      // 4. Fetch remote registers
-      const remoteRegisters = await fetchRegistersFromSupabase();
-      const localRegs = this.getRegisters();
-
-      if (remoteRegisters && remoteRegisters.length > 0) {
-        const regMap = new Map<string, Register>();
-        localRegs.forEach((r) => regMap.set(r.id, r));
-        remoteRegisters.forEach((remReg) => {
-          const existing = regMap.get(remReg.id) || regMap.get(remReg.code);
-          regMap.set(remReg.id, { ...existing, ...remReg });
-        });
-        const mergedRegs = Array.from(regMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-        setItem(STORAGE_KEYS.REGISTERS, mergedRegs);
-      } else if (remoteRegisters) {
-        for (const reg of localRegs) {
-          await syncRegisterToSupabase(reg);
-        }
-      }
-
-      // 5. Fetch remote fields
-      const remoteFields = await fetchFieldsFromSupabase();
-      const localFields = this.getAllFields();
-
-      if (remoteFields && remoteFields.length > 0) {
-        const fieldMap = new Map<string, RegisterField>();
-        localFields.forEach((f) => fieldMap.set(f.id, f));
-        remoteFields.forEach((remField) => {
-          const existing = fieldMap.get(remField.id);
-          const normRemGroup = remField.groupHeader ? remField.groupHeader.trim() : undefined;
-          fieldMap.set(remField.id, {
-            ...existing,
-            ...remField,
-            groupHeader: normRemGroup || existing?.groupHeader,
-          });
-        });
-        const mergedFields = Array.from(fieldMap.values()).sort((a, b) => a.displayOrder - b.displayOrder);
-        setItem(STORAGE_KEYS.FIELDS, mergedFields);
-      } else if (remoteFields) {
-        await syncFieldsToSupabase(localFields);
-      }
-
+      const remote = await this.fetchRemoteData();
+      this.applyRemoteData(remote);
       notifyListeners();
-
-      // 6. Subscribe to Realtime Postgres Changes
-      subscribeSupabaseRealtime(
-        () => this.pollSupabaseData(),
-        () => this.pollSupabaseData(),
-        () => this.pollSupabaseData(),
-        () => this.pollSupabaseData(),
-        () => this.pollSupabaseData()
-      );
+      return true;
     } catch (err) {
-      console.error('Supabase initial sync error:', err);
+      console.error('Failed to import backup into Supabase:', err);
+      return false;
     }
   }
 }
 
 export const store = new DataStore();
-store.initSupabaseSync();
+
+// Kick off the initial load from Supabase as soon as the module is imported.
+void store.initialize();
