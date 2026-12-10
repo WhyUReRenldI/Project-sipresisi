@@ -238,20 +238,20 @@ export const ImportExportModal: React.FC = () => {
       if (rawText.trim().startsWith('[') || rawText.trim().startsWith('{')) {
         const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.records || parsed.fields || parsed.registers)) {
-          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data 37 Register dan konfigurasi kolom ke database Supabase?')) {
-            const ok = await store.importFullBackup({
-              users: parsed.users,
+          if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data register dan konfigurasi kolom langsung ke pusat data?')) {
+            const res = await store.restoreBackup({
               registers: parsed.registers,
               fields: parsed.fields,
               records: parsed.records,
               rekapConfigs: parsed.rekapConfigs,
             });
 
-            if (ok) {
-              alert('✓ RESTORE BERHASIL! Seluruh data dari file backup telah dimuat ke Supabase dan tersinkron ke semua perangkat.');
-            } else {
-              alert('⚠️ RESTORE GAGAL. Pastikan Supabase terhubung dan migration SQL sudah dijalankan.');
-            }
+            alert(
+              res.success
+                ? `✓ RESTORE BERHASIL! ${res.message}`
+                : `⚠️ Restore gagal: ${res.message}`
+            );
+            if (res.success) window.location.reload();
             return;
           }
         }
@@ -385,12 +385,12 @@ export const ImportExportModal: React.FC = () => {
   const handleSaveToSourceCode = async () => {
     setSavePresetLoading(true);
     setSavePresetMsg(null);
-    const res = await store.saveCurrentDataAsInitialPreset();
+    const res = await store.pushAllToSupabase();
     setSavePresetLoading(false);
     if (res.success) {
       setSavePresetMsg({
         type: 'success',
-        text: '✅ BERHASIL! Seluruh data dan konfigurasi saat ini sudah tersimpan permanen di Supabase dan otomatis tampil di semua perangkat.',
+        text: `✅ ${res.message}`,
       });
     } else {
       setSavePresetMsg({
@@ -914,18 +914,18 @@ export const ImportExportModal: React.FC = () => {
         </div>
       )}
 
-      {/* Sync current data to Supabase */}
+      {/* Save Preset To Source Code for Publish */}
       <div className="bg-gradient-to-r from-blue-900 to-slate-900 rounded-xl border border-blue-800 p-6 shadow-md text-white space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <div className="flex items-center gap-2 font-mono font-bold text-xs text-blue-300 uppercase tracking-wider">
               <Sparkles className="h-4 w-4 text-amber-400" />
-              <span>SINKRONKAN DATA & KOLOM SAAT INI KE SUPABASE</span>
+              <span>MUAT ULANG DATA DARI PUSAT DATA</span>
             </div>
             <p className="text-xs text-slate-300 font-medium mt-1 leading-relaxed">
-              Gunakan tombol ini untuk memastikan seluruh data dan konfigurasi yang sedang tampil
-              sudah tersimpan permanen di Supabase. Supabase adalah sumber data utama aplikasi dan
-              otomatis dipakai di semua perangkat.
+              Kirim ulang seluruh katalog register, kolom, data entri, dan akun dari cache browser
+              ini langsung dari pusat data. Seluruh perubahan sudah otomatis tersimpan di
+              database; tombol ini hanya menyegarkan tampilan.
             </p>
           </div>
 
@@ -935,7 +935,7 @@ export const ImportExportModal: React.FC = () => {
             className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 px-5 py-2.5 text-xs font-black transition shadow-lg disabled:opacity-50 font-mono cursor-pointer"
           >
             <RefreshCw className={`h-4 w-4 ${savePresetLoading ? 'animate-spin' : ''}`} />
-            <span>{savePresetLoading ? 'Menyimpan...' : 'Simpan Permanen ke Supabase'}</span>
+            <span>{savePresetLoading ? 'Memuat...' : 'Muat Ulang Data'}</span>
           </button>
         </div>
 

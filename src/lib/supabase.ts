@@ -1,22 +1,29 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import {
-  RecordItem,
-  AuditLog,
-  User,
-  Register,
-  RegisterField,
-  RekapColumnConfig,
-} from '../types';
+import { RecordItem, AuditLog, User, Register, RegisterField, RekapColumnConfig } from '../types';
+import { SUPABASE_SQL_SCHEMA as schemaSql, SUPABASE_SQL_SEED as seedSql } from './sqlText';
 
 // ---------------------------------------------------------------------------
-// Configuration
-//
-// Supabase is the single source of truth for this application. Credentials are
-// read from environment variables only - they are never persisted in browser
-// storage (localStorage / sessionStorage).
+// Kredensial
 // ---------------------------------------------------------------------------
-
+// Shipyard menyuntikkan env saat container BOOT (bukan build), jadi
+// VITE_SUPABASE_* tidak ikut ter-bundle. docker-entrypoint.sh menulis
+// window.__APP_ENV__; itu sumber utama, env build hanya fallback.
 const env = (import.meta as any).env || {};
+
+const runtimeEnv = (): Record<string, string> => {
+  if (typeof window !== 'undefined') {
+    const w = window as any;
+    if (w.__APP_ENV__ && typeof w.__APP_ENV__ === 'object') return w.__APP_ENV__;
+  }
+  return {};
+};
+
+const readEnv = (key: string): string => {
+  const rt = runtimeEnv()[key];
+  if (typeof rt === 'string' && rt.trim()) return rt.trim();
+  const build = (env as any)[key] || (typeof process !== 'undefined' ? process.env?.[key] : '');
+  return typeof build === 'string' ? build : '';
+};
 
 const cleanUrl = (raw: string): string => {
   if (!raw) return '';
@@ -27,42 +34,58 @@ const cleanUrl = (raw: string): string => {
 };
 
 export const getSupabaseUrl = (): string => {
-  const envUrl =
-    (env.VITE_SUPABASE_URL as string) ||
-    (typeof process !== 'undefined' && process.env?.VITE_SUPABASE_URL) ||
-    '';
+  const envUrl = readEnv('VITE_SUPABASE_URL');
   if (envUrl && envUrl.trim() && !envUrl.includes('YOUR_')) return cleanUrl(envUrl);
+
+  if (typeof localStorage !== 'undefined') {
+    const saved = localStorage.getItem('app_supabase_url');
+    if (saved && saved.trim()) return cleanUrl(saved);
+  }
   return '';
 };
 
 export const getSupabaseAnonKey = (): string => {
-  const envKey =
-    (env.VITE_SUPABASE_ANON_KEY as string) ||
-    (typeof process !== 'undefined' && process.env?.VITE_SUPABASE_ANON_KEY) ||
-    '';
+  const envKey = readEnv('VITE_SUPABASE_ANON_KEY');
   if (envKey && envKey.trim() && !envKey.includes('YOUR_')) return envKey.trim();
+
+  if (typeof localStorage !== 'undefined') {
+    const saved = localStorage.getItem('app_supabase_anon_key');
+    if (saved && saved.trim()) return saved.trim();
+  }
   return '';
 };
 
-export const isSupabaseConfigured = (): boolean => {
-  const u = getSupabaseUrl();
-  const k = getSupabaseAnonKey();
-  return u.length > 0 && k.length > 0;
+export const isSupabaseConfigured = (): boolean =>
+  getSupabaseUrl().length > 0 && getSupabaseAnonKey().length > 0;
+
+export const getSupabaseProjectRef = (): string => {
+  const m = getSupabaseUrl().match(/^https?:\/\/([a-z0-9-]+)\.supabase\./i);
+  return m ? m[1] : '';
+};
+
+export const saveCustomSupabaseCredentials = (url: string, anonKey: string): void => {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.setItem('app_supabase_url', cleanUrl(url));
+    localStorage.setItem('app_supabase_anon_key', anonKey.trim());
+  }
+  supabaseInstance = null;
+  supabaseInstanceKey = '';
 };
 
 let supabaseInstance: SupabaseClient | null = null;
+let supabaseInstanceKey = '';
 
 export function getSupabaseClient(): SupabaseClient | null {
   if (!isSupabaseConfigured()) return null;
-
-  if (!supabaseInstance) {
+  const url = getSupabaseUrl();
+  const key = getSupabaseAnonKey();
+  const identity = `${url}::${key}`;
+  if (!supabaseInstance || supabaseInstanceKey !== identity) {
     try {
-      supabaseInstance = createClient(getSupabaseUrl(), getSupabaseAnonKey(), {
-        auth: {
-          persistSession: false,
-          autoRefreshToken: false,
-        },
+      supabaseInstance = createClient(url, key, {
+        auth: { persistSession: false, autoRefreshToken: false },
       });
+      supabaseInstanceKey = identity;
     } catch (e) {
       console.error('Failed to initialize Supabase client:', e);
       return null;
@@ -71,763 +94,682 @@ export function getSupabaseClient(): SupabaseClient | null {
   return supabaseInstance;
 }
 
-export const supabase = getSupabaseClient();
-
 // ---------------------------------------------------------------------------
-// SQL schema (shown inside the in-app Supabase setup modal)
+// Metadata tabel + deteksi skema
 // ---------------------------------------------------------------------------
+export const SUPABASE_TABLES = [
+  'users',
+  'registers',
+  'fields',
+  'records',
+  'audit_logs',
+  'rekap_configs',
+] as const;
 
-export const SUPABASE_SQL_SCHEMA = `-- ============================================================
--- SI-PRESISI RESKRIM 37 - SUPABASE SCHEMA (SOURCE OF TRUTH)
--- Jalankan seluruh query ini di SQL Editor Supabase.
--- ============================================================
+export type SupabaseTable = (typeof SUPABASE_TABLES)[number];
+export type TableStatus = Record<SupabaseTable, boolean>;
 
--- 1. Tabel User / Akun Petugas
-CREATE TABLE IF NOT EXISTS public.users (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  email TEXT NOT NULL UNIQUE,
-  role TEXT NOT NULL DEFAULT 'USER',
-  nrp TEXT,
-  department TEXT,
-  password TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 2. Tabel Registers / Metadata 37 Buku Register
-CREATE TABLE IF NOT EXISTS public.registers (
-  id TEXT PRIMARY KEY,
-  code TEXT NOT NULL UNIQUE,
-  name TEXT NOT NULL,
-  category TEXT NOT NULL,
-  description TEXT,
-  display_order INT NOT NULL DEFAULT 0,
-  is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 3. Tabel Fields / Struktur Kolom Setiap Register
-CREATE TABLE IF NOT EXISTS public.fields (
-  id TEXT PRIMARY KEY,
-  register_id TEXT NOT NULL REFERENCES public.registers(id) ON DELETE CASCADE,
-  parent_field_id TEXT,
-  group_header TEXT,
-  field_key TEXT NOT NULL,
-  field_label TEXT NOT NULL,
-  field_type TEXT NOT NULL,
-  options JSONB,
-  display_order INT NOT NULL DEFAULT 0,
-  is_required BOOLEAN NOT NULL DEFAULT FALSE,
-  is_searchable BOOLEAN NOT NULL DEFAULT TRUE,
-  is_rekap_source BOOLEAN NOT NULL DEFAULT TRUE,
-  is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 4. Tabel Records / Data Entri Register (B1-R37)
-CREATE TABLE IF NOT EXISTS public.records (
-  id TEXT PRIMARY KEY,
-  register_id TEXT NOT NULL,
-  "values" JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_by TEXT,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_by TEXT,
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  deleted_at TIMESTAMPTZ,
-  ref_register_code TEXT,
-  ref_record_id TEXT,
-  ref_key_value TEXT
-);
-
--- 5. Tabel Audit Logs / Jejak Aktivitas CRUD Semua Akun
-CREATE TABLE IF NOT EXISTS public.audit_logs (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL,
-  user_name TEXT NOT NULL,
-  user_role TEXT NOT NULL,
-  action TEXT NOT NULL,
-  register_code TEXT,
-  record_id TEXT,
-  details TEXT NOT NULL,
-  timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- 6. Tabel Rekap Column Config / Kolom Rekapitulasi Dinamis
-CREATE TABLE IF NOT EXISTS public.rekap_configs (
-  id TEXT PRIMARY KEY,
-  label TEXT NOT NULL,
-  source_register_id TEXT NOT NULL,
-  source_field_key TEXT NOT NULL,
-  display_order INT NOT NULL DEFAULT 0,
-  is_active BOOLEAN NOT NULL DEFAULT TRUE,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Indexes untuk performa query
-CREATE INDEX IF NOT EXISTS idx_records_register_id ON public.records(register_id);
-CREATE INDEX IF NOT EXISTS idx_records_created_at ON public.records(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_fields_register_id ON public.fields(register_id);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON public.audit_logs(timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_rekap_configs_order ON public.rekap_configs(display_order);
-
--- Trigger updated_at otomatis
-CREATE OR REPLACE FUNCTION public.touch_updated_at()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
-BEGIN
-  NEW.updated_at = NOW();
-  RETURN NEW;
-END;
-$$;
-
-DROP TRIGGER IF EXISTS trg_users_touch ON public.users;
-CREATE TRIGGER trg_users_touch BEFORE UPDATE ON public.users
-FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
-
-DROP TRIGGER IF EXISTS trg_registers_touch ON public.registers;
-CREATE TRIGGER trg_registers_touch BEFORE UPDATE ON public.registers
-FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
-
-DROP TRIGGER IF EXISTS trg_fields_touch ON public.fields;
-CREATE TRIGGER trg_fields_touch BEFORE UPDATE ON public.fields
-FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
-
-DROP TRIGGER IF EXISTS trg_records_touch ON public.records;
-CREATE TRIGGER trg_records_touch BEFORE UPDATE ON public.records
-FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
-
-DROP TRIGGER IF EXISTS trg_rekap_configs_touch ON public.rekap_configs;
-CREATE TRIGGER trg_rekap_configs_touch BEFORE UPDATE ON public.rekap_configs
-FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
-
--- Row Level Security (anon key app - sesuaikan untuk produksi)
-GRANT USAGE ON SCHEMA public TO anon, authenticated;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
-
-ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.registers ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.fields ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.records ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.rekap_configs ENABLE ROW LEVEL SECURITY;
-
-DROP POLICY IF EXISTS "Allow Anonymous All Users" ON public.users;
-CREATE POLICY "Allow Anonymous All Users" ON public.users FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Anonymous All Registers" ON public.registers;
-CREATE POLICY "Allow Anonymous All Registers" ON public.registers FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Anonymous All Fields" ON public.fields;
-CREATE POLICY "Allow Anonymous All Fields" ON public.fields FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Anonymous All Records" ON public.records;
-CREATE POLICY "Allow Anonymous All Records" ON public.records FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Anonymous All AuditLogs" ON public.audit_logs;
-CREATE POLICY "Allow Anonymous All AuditLogs" ON public.audit_logs FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow Anonymous All RekapConfigs" ON public.rekap_configs;
-CREATE POLICY "Allow Anonymous All RekapConfigs" ON public.rekap_configs FOR ALL USING (true) WITH CHECK (true);
-
--- Aktifkan Realtime untuk sinkronisasi multi-device (idempotent)
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'users') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.users;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'registers') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.registers;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'fields') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.fields;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'records') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.records;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'audit_logs') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.audit_logs;
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'rekap_configs') THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.rekap_configs;
-  END IF;
-END $$;
-`;
-
-// ---------------------------------------------------------------------------
-// Row mappers (snake_case <-> camelCase)
-// ---------------------------------------------------------------------------
-
-function toUser(row: any): User {
-  return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    nrp: row.nrp ?? undefined,
-    department: row.department ?? undefined,
-    password: row.password ?? undefined,
-  };
+export interface DatabaseHealth {
+  configured: boolean;
+  reachable: boolean;
+  tables: TableStatus;
+  missing: SupabaseTable[];
+  counts: Record<string, number>;
+  authReady: boolean;
+  error?: string;
+  checkedAt: string;
 }
 
-function toRegister(row: any): Register {
-  return {
-    id: row.id,
-    code: row.code,
-    name: row.name,
-    category: row.category as Register['category'],
-    description: row.description ?? undefined,
-    displayOrder: row.display_order ?? 0,
-    isActive: row.is_active ?? true,
-  };
-}
+const emptyStatus = (): TableStatus => ({
+  users: false,
+  registers: false,
+  fields: false,
+  records: false,
+  audit_logs: false,
+  rekap_configs: false,
+});
 
-function toField(row: any): RegisterField {
-  return {
-    id: row.id,
-    registerId: row.register_id,
-    parentFieldId: row.parent_field_id ?? undefined,
-    groupHeader: row.group_header ?? undefined,
-    fieldKey: row.field_key,
-    fieldLabel: row.field_label,
-    fieldType: row.field_type,
-    options: row.options ?? undefined,
-    displayOrder: row.display_order ?? 0,
-    isRequired: row.is_required ?? false,
-    isSearchable: row.is_searchable ?? true,
-    isRekapSource: row.is_rekap_source ?? true,
-    isActive: row.is_active ?? true,
-  };
-}
+const errorText = (err: any): string =>
+  String(err?.message || err?.details || err?.hint || err || 'Unknown error');
 
-function toRecord(row: any): RecordItem {
-  return {
-    id: row.id,
-    registerId: row.register_id,
-    values: row.values || {},
-    createdBy: row.created_by || '',
-    createdAt: row.created_at,
-    updatedBy: row.updated_by || '',
-    updatedAt: row.updated_at,
-    deletedAt: row.deleted_at ?? undefined,
-    refRegisterCode: row.ref_register_code ?? undefined,
-    refRecordId: row.ref_record_id ?? undefined,
-    refKeyValue: row.ref_key_value ?? undefined,
-  };
-}
+export const isMissingTableError = (err: any): boolean => {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err.details || '');
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    /could not find the table|does not exist|relation .* does not exist/i.test(msg)
+  );
+};
 
-function toRekapConfig(row: any): RekapColumnConfig {
-  return {
-    id: row.id,
-    label: row.label,
-    sourceRegisterId: row.source_register_id,
-    sourceFieldKey: row.source_field_key,
-    displayOrder: row.display_order ?? 0,
-    isActive: row.is_active ?? true,
-  };
-}
+export const isMissingFunctionError = (err: any): boolean => {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err.details || '');
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    /could not find the function|function .* does not exist/i.test(msg)
+  );
+};
 
-function toAuditLog(row: any): AuditLog {
-  return {
-    id: row.id,
-    userId: row.user_id,
-    userName: row.user_name,
-    userRole: row.user_role,
-    action: row.action,
-    registerCode: row.register_code,
-    recordId: row.record_id ?? undefined,
-    details: row.details,
-    timestamp: row.timestamp,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Write helpers - every mutation goes straight to Supabase
-// ---------------------------------------------------------------------------
-
-export async function syncRecordToSupabase(record: RecordItem): Promise<boolean> {
-  return syncRecordsToSupabase([record]);
-}
-
-export async function syncRecordsToSupabase(records: RecordItem[]): Promise<boolean> {
+/** Cek kesiapan database: satu RPC `app_db_status()` bila sudah terpasang. */
+export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
   const client = getSupabaseClient();
-  if (!client || records.length === 0) return false;
+  const base: DatabaseHealth = {
+    configured: !!client,
+    reachable: false,
+    tables: emptyStatus(),
+    missing: [...SUPABASE_TABLES],
+    counts: {},
+    authReady: false,
+    checkedAt: new Date().toISOString(),
+  };
+  if (!client) return { ...base, error: 'Kredensial Supabase belum diatur.' };
 
   try {
-    const payload = records.map((record) => ({
-      id: record.id,
-      register_id: record.registerId,
-      values: record.values,
-      created_by: record.createdBy,
-      created_at: record.createdAt,
-      updated_by: record.updatedBy,
-      updated_at: record.updatedAt,
-      deleted_at: record.deletedAt || null,
-      ref_register_code: record.refRegisterCode || null,
-      ref_record_id: record.refRecordId || null,
-      ref_key_value: record.refKeyValue || null,
-    }));
-
-    for (let i = 0; i < payload.length; i += 500) {
-      const { error } = await client
-        .from('records')
-        .upsert(payload.slice(i, i + 500), { onConflict: 'id' });
-      if (error) {
-        console.warn('Supabase records upsert warning:', error.message);
-        return false;
-      }
+    const { data, error } = await client.rpc('app_db_status');
+    if (!error && data && typeof data === 'object') {
+      const tables = { ...emptyStatus() };
+      SUPABASE_TABLES.forEach((t) => {
+        tables[t] = Boolean((data as any)[t]);
+      });
+      const health: DatabaseHealth = {
+        ...base,
+        reachable: true,
+        tables,
+        missing: SUPABASE_TABLES.filter((t) => !tables[t]),
+        authReady: Boolean((data as any).auth_rpc),
+      };
+      if (health.missing.length === 0) health.counts = (await fetchTableCounts()) || {};
+      return health;
     }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync records to Supabase:', err);
-    return false;
+  } catch {
+    /* RPC belum ada — lanjut fallback */
   }
+
+  const tables = { ...emptyStatus() };
+  let reachable = false;
+  let lastError = '';
+  for (const table of SUPABASE_TABLES) {
+    // HEAD bisa mengembalikan 204 tanpa error untuk tabel yang tidak ada,
+    // jadi pakai GET + Range 0-0 agar error PGRST205 benar-benar terlihat.
+    const { error } = await client
+      .from(table)
+      .select('id', { count: 'exact' })
+      .range(0, 0);
+    if (!error) {
+      tables[table] = true;
+      reachable = true;
+    } else if (!isMissingTableError(error)) {
+      reachable = true;
+      lastError = errorText(error);
+    }
+  }
+
+  const health: DatabaseHealth = {
+    ...base,
+    reachable,
+    tables,
+    missing: SUPABASE_TABLES.filter((t) => !tables[t]),
+    error: lastError || undefined,
+  };
+  if (health.missing.length === 0) health.counts = (await fetchTableCounts()) || {};
+  return health;
 }
 
-export async function deleteRecordFromSupabase(recordId: string): Promise<boolean> {
+/** Jumlah baris per tabel (view v_database_stats, fallback head-count). */
+export async function fetchTableCounts(): Promise<Record<string, number> | null> {
   const client = getSupabaseClient();
-  if (!client) return false;
+  if (!client) return null;
 
   try {
-    const { error } = await client.from('records').delete().eq('id', recordId);
-    if (error) {
-      console.warn('Supabase record delete warning:', error.message);
-      return false;
+    const { data, error } = await client.from('v_database_stats').select('table_name,row_count');
+    if (!error && data && data.length) {
+      const out: Record<string, number> = {};
+      data.forEach((row: any) => {
+        out[row.table_name] = Number(row.row_count) || 0;
+      });
+      return out;
     }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete record from Supabase:', err);
-    return false;
+  } catch {
+    /* view belum ada */
   }
+
+  const out: Record<string, number> = {};
+  for (const table of SUPABASE_TABLES) {
+    const { count, error } = await client
+      .from(table)
+      .select('id', { count: 'exact' })
+      .range(0, 0);
+    if (!error) out[table] = count ?? 0;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
-export async function deleteRecordsForRegisterFromSupabase(
-  registerId: string
+// ---------------------------------------------------------------------------
+// SQL untuk SQL Editor Supabase
+// ---------------------------------------------------------------------------
+export const SUPABASE_SQL_SCHEMA = schemaSql;
+export const SUPABASE_SQL_SEED = seedSql;
+export const SUPABASE_SQL_ALL = `${schemaSql}\n\n${seedSql}`;
+
+// ---------------------------------------------------------------------------
+// Autentikasi
+// ---------------------------------------------------------------------------
+export interface AuthResult {
+  ok: boolean;
+  user?: User;
+  error?: string;
+  needsMigration?: boolean;
+}
+
+/**
+ * Login diverifikasi di server lewat RPC `app_login` (hash bcrypt di DB).
+ * Klien tidak pernah menerima password maupun hash.
+ */
+export async function loginWithPassword(login: string, password: string): Promise<AuthResult> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Database Supabase belum terhubung.' };
+
+  const { data, error } = await client.rpc('app_login', {
+    p_login: login,
+    p_password: password,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      return {
+        ok: false,
+        needsMigration: true,
+        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
+      };
+    }
+    return { ok: false, error: errorText(error) };
+  }
+
+  if (!data) return { ok: false, error: 'Username atau password salah.' };
+
+  const u = data as any;
+  return {
+    ok: true,
+    user: {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      role: u.role,
+      nrp: u.nrp || undefined,
+      department: u.department || undefined,
+      avatar: u.avatar || undefined,
+    },
+  };
+}
+
+export async function setPasswordInSupabase(
+  userId: string,
+  newPassword: string
 ): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
-
-  try {
-    const { error } = await client.from('records').delete().eq('register_id', registerId);
-    if (error) {
-      console.warn('Supabase register records delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete register records from Supabase:', err);
+  const { data, error } = await client.rpc('app_set_password', {
+    p_user_id: userId,
+    p_new_password: newPassword,
+  });
+  if (error) {
+    console.warn('Supabase set password:', errorText(error));
     return false;
   }
+  return data === true;
 }
 
-export async function syncAuditLogToSupabase(log: AuditLog): Promise<boolean> {
+// ---------------------------------------------------------------------------
+// Users
+// ---------------------------------------------------------------------------
+/** Hanya kolom aman — password/hash tidak pernah dibaca klien. */
+export async function fetchUsersFromSupabase(): Promise<User[] | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const base = 'id,name,email,role,nrp,department';
+  let result: any = await client
+    .from('users')
+    .select(`${base},avatar`)
+    .order('name', { ascending: true });
+
+  // Database lama belum punya kolom avatar (SQL belum dijalankan).
+  if (result.error && /avatar/i.test(String(result.error.message || ''))) {
+    result = await client.from('users').select(base).order('name', { ascending: true });
+  }
+
+  const { data, error } = result;
+  if (error || !data) {
+    console.warn('Supabase fetch users:', errorText(error));
+    return null;
+  }
+  return data.map((item: any) => ({
+    id: item.id,
+    name: item.name,
+    email: item.email,
+    role: item.role,
+    nrp: item.nrp || undefined,
+    department: item.department || undefined,
+    avatar: item.avatar || undefined,
+  }));
+}
+
+export async function upsertUserToSupabase(user: User): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
 
-  try {
-    const { error } = await client.from('audit_logs').upsert(
-      {
-        id: log.id,
-        user_id: log.userId,
-        user_name: log.userName,
-        user_role: log.userRole,
-        action: log.action,
-        register_code: log.registerCode,
-        record_id: log.recordId || null,
-        details: log.details,
-        timestamp: log.timestamp,
-      },
-      { onConflict: 'id' }
-    );
+  const payload: Record<string, any> = {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    nrp: user.nrp ?? null,
+    department: user.department ?? null,
+    avatar: user.avatar ?? null,
+  };
 
-    if (error) {
-      console.warn('Supabase audit log insert warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync audit log to Supabase:', err);
-    return false;
+  let { error } = await client.from('users').upsert(payload, { onConflict: 'id' });
+  if (error && /avatar/i.test(String(error.message || ''))) {
+    delete payload.avatar;
+    ({ error } = await client.from('users').upsert(payload, { onConflict: 'id' }));
   }
-}
 
-export async function syncUserToSupabase(user: User): Promise<boolean> {
-  return syncUsersToSupabase([user]);
-}
-
-export async function syncUsersToSupabase(users: User[]): Promise<boolean> {
-  const client = getSupabaseClient();
-  if (!client || users.length === 0) return false;
-
-  try {
-    const payload = users.map((user) => ({
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      nrp: user.nrp ?? null,
-      department: user.department ?? null,
-      password: user.password ?? null,
-    }));
-
-    for (let i = 0; i < payload.length; i += 500) {
-      const { error } = await client
-        .from('users')
-        .upsert(payload.slice(i, i + 500), { onConflict: 'id' });
-      if (error) {
-        console.warn('Supabase users upsert warning:', error.message);
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync users to Supabase:', err);
-    return false;
-  }
+  if (error) console.warn('Supabase upsert user:', errorText(error));
+  return !error;
 }
 
 export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
+  const { error } = await client.from('users').delete().eq('id', userId);
+  if (error) console.warn('Supabase delete user:', errorText(error));
+  return !error;
+}
 
-  try {
-    const { error } = await client.from('users').delete().eq('id', userId);
-    if (error) {
-      console.warn('Supabase user delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete user from Supabase:', err);
-    return false;
+// ---------------------------------------------------------------------------
+// Registers
+// ---------------------------------------------------------------------------
+export async function fetchRegistersFromSupabase(): Promise<Register[] | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('registers')
+    .select('*')
+    .order('display_order', { ascending: true });
+  if (error || !data) {
+    console.warn('Supabase fetch registers:', errorText(error));
+    return null;
   }
+  return data.map((item: any) => ({
+    id: item.id,
+    code: item.code,
+    name: item.name,
+    category: item.category,
+    description: item.description || undefined,
+    displayOrder: item.display_order ?? 0,
+    isActive: item.is_active ?? true,
+  }));
 }
 
-export async function syncRegisterToSupabase(register: Register): Promise<boolean> {
-  return syncRegistersToSupabase([register]);
-}
-
-export async function syncRegistersToSupabase(registers: Register[]): Promise<boolean> {
+export async function upsertRegistersToSupabase(registers: Register[]): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || registers.length === 0) return false;
-
-  try {
-    const payload = registers.map((register) => ({
-      id: register.id,
-      code: register.code,
-      name: register.name,
-      category: register.category,
-      description: register.description || null,
-      display_order: register.displayOrder,
-      is_active: register.isActive,
-    }));
-
-    for (let i = 0; i < payload.length; i += 500) {
-      const { error } = await client
-        .from('registers')
-        .upsert(payload.slice(i, i + 500), { onConflict: 'id' });
-      if (error) {
-        console.warn('Supabase registers upsert warning:', error.message);
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync registers to Supabase:', err);
-    return false;
-  }
+  const { error } = await client.from('registers').upsert(
+    registers.map((r) => ({
+      id: r.id,
+      code: r.code,
+      name: r.name,
+      category: r.category,
+      description: r.description ?? null,
+      display_order: r.displayOrder,
+      is_active: r.isActive,
+    })),
+    { onConflict: 'id' }
+  );
+  if (error) console.warn('Supabase upsert registers:', errorText(error));
+  return !error;
 }
 
+/** Hapus register beserta kolom-kolomnya (tidak menyisakan baris yatim). */
 export async function deleteRegisterFromSupabase(registerId: string): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
 
-  try {
-    const { error } = await client.from('registers').delete().eq('id', registerId);
-    if (error) {
-      console.warn('Supabase register delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete register from Supabase:', err);
+  const { error } = await client.from('registers').delete().eq('id', registerId);
+  if (error) {
+    console.warn('Supabase delete register:', errorText(error));
     return false;
   }
+  const { error: fieldError } = await client
+    .from('fields')
+    .delete()
+    .eq('register_id', registerId);
+  if (fieldError) console.warn('Supabase delete register fields:', errorText(fieldError));
+  return true;
 }
 
-export async function syncFieldsToSupabase(fields: RegisterField[]): Promise<boolean> {
+// ---------------------------------------------------------------------------
+// Fields
+// ---------------------------------------------------------------------------
+export async function fetchFieldsFromSupabase(): Promise<RegisterField[] | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('fields')
+    .select('*')
+    .order('display_order', { ascending: true });
+  if (error || !data) {
+    console.warn('Supabase fetch fields:', errorText(error));
+    return null;
+  }
+  return data.map((item: any) => ({
+    id: item.id,
+    registerId: item.register_id,
+    parentFieldId: item.parent_field_id || undefined,
+    groupHeader: item.group_header || undefined,
+    fieldKey: item.field_key,
+    fieldLabel: item.field_label,
+    fieldType: item.field_type,
+    options: Array.isArray(item.options) ? item.options : undefined,
+    displayOrder: item.display_order ?? 0,
+    isRequired: item.is_required ?? false,
+    isSearchable: item.is_searchable ?? true,
+    isRekapSource: item.is_rekap_source ?? true,
+    isActive: item.is_active ?? true,
+  }));
+}
+
+export async function upsertFieldsToSupabase(fields: RegisterField[]): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || fields.length === 0) return false;
-
-  try {
-    const payload = fields.map((f) => ({
+  const { error } = await client.from('fields').upsert(
+    fields.map((f) => ({
       id: f.id,
       register_id: f.registerId,
-      parent_field_id: f.parentFieldId || null,
-      group_header: f.groupHeader || null,
+      parent_field_id: f.parentFieldId ?? null,
+      group_header: f.groupHeader ? f.groupHeader.trim() : null,
       field_key: f.fieldKey,
       field_label: f.fieldLabel,
       field_type: f.fieldType,
-      options: f.options || null,
+      options: f.options && f.options.length ? f.options : null,
       display_order: f.displayOrder,
       is_required: f.isRequired,
       is_searchable: f.isSearchable,
       is_rekap_source: f.isRekapSource,
       is_active: f.isActive,
-    }));
-
-    for (let i = 0; i < payload.length; i += 500) {
-      const { error } = await client
-        .from('fields')
-        .upsert(payload.slice(i, i + 500), { onConflict: 'id' });
-      if (error) {
-        console.warn('Supabase fields upsert warning:', error.message);
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync fields to Supabase:', err);
-    return false;
-  }
+    })),
+    { onConflict: 'id' }
+  );
+  if (error) console.warn('Supabase upsert fields:', errorText(error));
+  return !error;
 }
 
 export async function deleteFieldFromSupabase(fieldId: string): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
-
-  try {
-    const { error } = await client.from('fields').delete().eq('id', fieldId);
-    if (error) {
-      console.warn('Supabase field delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete field from Supabase:', err);
-    return false;
-  }
+  const { error } = await client.from('fields').delete().eq('id', fieldId);
+  if (error) console.warn('Supabase delete field:', errorText(error));
+  return !error;
 }
 
-export async function deleteFieldsForRegisterFromSupabase(
-  registerId: string
-): Promise<boolean> {
+// ---------------------------------------------------------------------------
+// Rekap configs
+// ---------------------------------------------------------------------------
+export async function fetchRekapConfigsFromSupabase(): Promise<RekapColumnConfig[] | null> {
   const client = getSupabaseClient();
-  if (!client) return false;
-
-  try {
-    const { error } = await client.from('fields').delete().eq('register_id', registerId);
-    if (error) {
-      console.warn('Supabase fields delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete register fields from Supabase:', err);
-    return false;
+  if (!client) return null;
+  const { data, error } = await client
+    .from('rekap_configs')
+    .select('*')
+    .order('display_order', { ascending: true });
+  if (error || !data) {
+    if (!isMissingTableError(error))
+      console.warn('Supabase fetch rekap_configs:', errorText(error));
+    return null;
   }
+  return data.map((item: any) => ({
+    id: item.id,
+    label: item.label,
+    sourceRegisterId: item.source_register_id,
+    sourceFieldKey: item.source_field_key,
+    displayOrder: item.display_order ?? 0,
+    isActive: item.is_active ?? true,
+  }));
 }
 
-export async function syncRekapConfigsToSupabase(
+export async function upsertRekapConfigsToSupabase(
   configs: RekapColumnConfig[]
 ): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || configs.length === 0) return false;
-
-  try {
-    const payload = configs.map((c) => ({
+  const { error } = await client.from('rekap_configs').upsert(
+    configs.map((c) => ({
       id: c.id,
       label: c.label,
       source_register_id: c.sourceRegisterId,
       source_field_key: c.sourceFieldKey,
       display_order: c.displayOrder,
       is_active: c.isActive,
-    }));
-
-    for (let i = 0; i < payload.length; i += 500) {
-      const { error } = await client
-        .from('rekap_configs')
-        .upsert(payload.slice(i, i + 500), { onConflict: 'id' });
-      if (error) {
-        console.warn('Supabase rekap configs upsert warning:', error.message);
-        return false;
-      }
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to sync rekap configs to Supabase:', err);
+    })),
+    { onConflict: 'id' }
+  );
+  if (error) {
+    if (!isMissingTableError(error))
+      console.warn('Supabase upsert rekap_configs:', errorText(error));
     return false;
   }
+  return true;
 }
 
 export async function deleteRekapConfigFromSupabase(configId: string): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
-
-  try {
-    const { error } = await client.from('rekap_configs').delete().eq('id', configId);
-    if (error) {
-      console.warn('Supabase rekap config delete warning:', error.message);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('Failed to delete rekap config from Supabase:', err);
-    return false;
-  }
+  const { error } = await client.from('rekap_configs').delete().eq('id', configId);
+  return !error;
 }
 
 // ---------------------------------------------------------------------------
-// Read helpers
+// Records
 // ---------------------------------------------------------------------------
+const RECORD_COLUMNS =
+  'id,register_id,values,created_by,created_at,updated_by,updated_at,deleted_at,ref_register_code,ref_record_id,ref_key_value';
 
+const recordToRow = (record: RecordItem) => ({
+  id: record.id,
+  register_id: record.registerId,
+  values: record.values ?? {},
+  created_by: record.createdBy ?? null,
+  created_at: record.createdAt || new Date().toISOString(),
+  updated_by: record.updatedBy ?? null,
+  // updated_at TIDAK dikirim: database memakai jam server (DEFAULT now() saat
+  // insert, trigger saat update). Ini menjaga polling "berubah sejak kapan"
+  // tetap benar walau jam perangkat pengguna tidak akurat.
+  deleted_at: record.deletedAt || null,
+  ref_register_code: record.refRegisterCode ?? null,
+  ref_record_id: record.refRecordId ?? null,
+  ref_key_value: record.refKeyValue ?? null,
+});
+
+export async function upsertRecordToSupabase(record: RecordItem): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.from('records').upsert(recordToRow(record), { onConflict: 'id' });
+  if (error) console.warn('Supabase upsert record:', errorText(error));
+  return !error;
+}
+
+export async function upsertRecordsToSupabase(records: RecordItem[]): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client || records.length === 0) return false;
+  for (let i = 0; i < records.length; i += 200) {
+    const batch = records.slice(i, i + 200).map(recordToRow);
+    const { error } = await client.from('records').upsert(batch, { onConflict: 'id' });
+    if (error) {
+      console.warn('Supabase bulk upsert records:', errorText(error));
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function deleteRecordFromSupabase(recordId: string): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.from('records').delete().eq('id', recordId);
+  if (error) console.warn('Supabase delete record:', errorText(error));
+  return !error;
+}
+
+const mapRecord = (item: any): RecordItem => ({
+  id: item.id,
+  registerId: item.register_id,
+  values: item.values || {},
+  createdBy: item.created_by || '',
+  createdAt: item.created_at,
+  updatedBy: item.updated_by || '',
+  updatedAt: item.updated_at,
+  deletedAt: item.deleted_at || undefined,
+  refRegisterCode: item.ref_register_code || undefined,
+  refRecordId: item.ref_record_id || undefined,
+  refKeyValue: item.ref_key_value || undefined,
+  _synced: true,
+});
+
+/** Baris cermin lama (register_id = _sys_*) bukan data register. */
+const isUserRecordRow = (row: any): boolean =>
+  !String(row?.register_id || '').startsWith('_sys_');
+
+/**
+ * Ambil SEMUA record dengan pagination. PostgREST membatasi 1000 baris per
+ * request; tanpa loop ini data di atas 1000 baris hilang diam-diam.
+ */
 export async function fetchRecordsFromSupabase(): Promise<RecordItem[] | null> {
   const client = getSupabaseClient();
   if (!client) return null;
 
+  const pageSize = 1000;
+  const rows: any[] = [];
   try {
-    const { data, error } = await client
-      .from('records')
-      .select('*')
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false });
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await client
+        .from('records')
+        .select(RECORD_COLUMNS)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + pageSize - 1);
 
-    if (error || !data) {
-      console.warn('Supabase fetch records warning:', error?.message);
-      return null;
+      if (error) {
+        console.warn('Supabase fetch records:', errorText(error));
+        return rows.length ? rows.map(mapRecord) : null;
+      }
+      if (!data || data.length === 0) break;
+      rows.push(...data.filter(isUserRecordRow));
+      if (data.length < pageSize) break;
     }
-    return data.map(toRecord);
   } catch (err) {
     console.error('Failed to fetch records from Supabase:', err);
     return null;
   }
+  return rows.map(mapRecord);
 }
 
-export async function fetchAuditLogsFromSupabase(): Promise<AuditLog[] | null> {
+/** Ambil record yang berubah setelah `sinceIso` (polling ringan). */
+export async function fetchRecordsSinceSupabase(sinceIso: string): Promise<RecordItem[] | null> {
   const client = getSupabaseClient();
   if (!client) return null;
 
-  try {
+  const pageSize = 1000;
+  const rows: any[] = [];
+  for (let from = 0; ; from += pageSize) {
     const { data, error } = await client
-      .from('audit_logs')
-      .select('*')
-      .order('timestamp', { ascending: false })
-      .limit(500);
-
-    if (error || !data) {
-      console.warn('Supabase fetch audit logs warning:', error?.message);
-      return null;
+      .from('records')
+      .select(RECORD_COLUMNS)
+      .gt('updated_at', sinceIso)
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) {
+      console.warn('Supabase fetch records since:', errorText(error));
+      return rows.length ? rows.map(mapRecord) : null;
     }
-    return data.map(toAuditLog);
-  } catch (err) {
-    console.error('Failed to fetch audit logs from Supabase:', err);
-    return null;
+    if (!data || data.length === 0) break;
+    rows.push(...data.filter(isUserRecordRow));
+    if (data.length < pageSize) break;
   }
+  return rows.map(mapRecord);
 }
 
-export async function fetchUsersFromSupabase(): Promise<User[] | null> {
+// ---------------------------------------------------------------------------
+// Audit logs
+// ---------------------------------------------------------------------------
+export async function fetchAuditLogsFromSupabase(limit = 500): Promise<AuditLog[] | null> {
   const client = getSupabaseClient();
   if (!client) return null;
-
-  try {
-    const { data, error } = await client.from('users').select('*');
-    if (error || !data) {
-      console.warn('Supabase fetch users warning:', error?.message);
-      return null;
-    }
-    return data.map(toUser);
-  } catch (err) {
-    console.error('Failed to fetch users from Supabase:', err);
+  const { data, error } = await client
+    .from('audit_logs')
+    .select('*')
+    .order('timestamp', { ascending: false })
+    .limit(limit);
+  if (error || !data) {
+    console.warn('Supabase fetch audit_logs:', errorText(error));
     return null;
   }
+  return data.map((item: any) => ({
+    id: item.id,
+    userId: item.user_id,
+    userName: item.user_name,
+    userRole: item.user_role,
+    action: item.action,
+    registerCode: item.register_code || '',
+    recordId: item.record_id || undefined,
+    details: item.details,
+    timestamp: item.timestamp,
+  }));
 }
 
-export async function fetchRegistersFromSupabase(): Promise<Register[] | null> {
+export async function upsertAuditLogToSupabase(log: AuditLog): Promise<boolean> {
   const client = getSupabaseClient();
-  if (!client) return null;
-
-  try {
-    const { data, error } = await client
-      .from('registers')
-      .select('*')
-      .order('display_order', { ascending: true });
-
-    if (error || !data) {
-      console.warn('Supabase fetch registers warning:', error?.message);
-      return null;
-    }
-    return data.map(toRegister);
-  } catch (err) {
-    console.error('Failed to fetch registers from Supabase:', err);
-    return null;
-  }
-}
-
-export async function fetchFieldsFromSupabase(): Promise<RegisterField[] | null> {
-  const client = getSupabaseClient();
-  if (!client) return null;
-
-  try {
-    const { data, error } = await client
-      .from('fields')
-      .select('*')
-      .order('display_order', { ascending: true });
-
-    if (error || !data) {
-      console.warn('Supabase fetch fields warning:', error?.message);
-      return null;
-    }
-    return data.map(toField);
-  } catch (err) {
-    console.error('Failed to fetch fields from Supabase:', err);
-    return null;
-  }
-}
-
-export async function fetchRekapConfigsFromSupabase(): Promise<
-  RekapColumnConfig[] | null
-> {
-  const client = getSupabaseClient();
-  if (!client) return null;
-
-  try {
-    const { data, error } = await client
-      .from('rekap_configs')
-      .select('*')
-      .order('display_order', { ascending: true });
-
-    if (error || !data) {
-      console.warn('Supabase fetch rekap configs warning:', error?.message);
-      return null;
-    }
-    return data.map(toRekapConfig);
-  } catch (err) {
-    console.error('Failed to fetch rekap configs from Supabase:', err);
-    return null;
-  }
+  if (!client) return false;
+  const { error } = await client.from('audit_logs').upsert(
+    {
+      id: log.id,
+      user_id: log.userId,
+      user_name: log.userName,
+      user_role: log.userRole,
+      action: log.action,
+      register_code: log.registerCode,
+      record_id: log.recordId ?? null,
+      details: log.details,
+      timestamp: log.timestamp,
+    },
+    { onConflict: 'id' }
+  );
+  if (error) console.warn('Supabase upsert audit log:', errorText(error));
+  return !error;
 }
 
 // ---------------------------------------------------------------------------
 // Realtime
 // ---------------------------------------------------------------------------
-
-export function subscribeSupabaseRealtime(onChange: () => void): () => void {
+/** Satu channel untuk semua tabel; store yang melakukan debounce. */
+export function subscribeSupabaseRealtime(onChange: (table: SupabaseTable) => void): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
 
-  const channel = client
-    .channel('public-db-changes')
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'records' }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'audit_logs' }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'users' }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'registers' }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'fields' }, onChange)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'rekap_configs' }, onChange)
-    .subscribe();
+  let channel = client.channel('sipresisi-db-changes');
+  SUPABASE_TABLES.forEach((table) => {
+    channel = channel.on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table },
+      () => onChange(table)
+    );
+  });
 
+  channel.subscribe();
   return () => {
     client.removeChannel(channel);
   };

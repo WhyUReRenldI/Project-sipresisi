@@ -12,6 +12,7 @@ import {
   BookOpen,
   FolderPlus,
   SlidersHorizontal,
+  Database as DatabaseIcon,
 } from 'lucide-react';
 import { store, subscribeStore } from '../services/store';
 import { t } from '../utils/i18n';
@@ -303,6 +304,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <FileSpreadsheet className="h-3.5 w-3.5" />
               <span>{t('nav.import_export')}</span>
             </button>
+
+            {currentUser?.role === 'ADMIN' && (
+              <button
+                onClick={() => handleItemClick(() => onSelectView('database'))}
+                className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
+                  activeView === 'database'
+                    ? 'bg-white/10 text-white font-bold'
+                    : 'hover:bg-white/5 text-gray-400 hover:text-white'
+                }`}
+              >
+                <DatabaseIcon className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Database & SQL</span>
+              </button>
+            )}
           </nav>
         </div>
       </div>
@@ -310,12 +325,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {/* Footer System Status Info */}
       <div className="p-4 bg-[#0d0d0d] text-[10px] font-mono text-gray-400 border-t border-[#2d2d2d] space-y-1">
         <div className="flex items-center justify-between">
-          <span>SYSTEM STATUS:</span>
-          <span className="text-emerald-400 font-bold">CONNECTED</span>
+          <span>STATUS SISTEM:</span>
+          <span className={store.getSyncState().online ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+            {store.getSyncState().online ? 'AKTIF' : 'MENUNGGU KONEKSI'}
+          </span>
         </div>
         <div className="flex items-center justify-between text-gray-500">
-          <span>SUPABASE_ID:</span>
-          <span className="text-gray-300">XA-9921</span>
+          <span>VERSI APLIKASI:</span>
+          <span className="text-gray-300">2.5.1</span>
         </div>
       </div>
     </aside>

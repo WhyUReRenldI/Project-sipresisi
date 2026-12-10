@@ -1,6 +1,6 @@
 {
-  "name": "SI-PRESISI RESKRIM 37",
-  "description": "Sistem Informasi Register & Rekapitulasi Digital Reskrim Polri - 37 Register Perkara Terpadu & Rekap Dinamis",
+  "name": "SISBINOPS",
+  "description": "SISBINOPS - Sistem Informasi Pembinaan Operasi: Register & Rekapitulasi Digital Polri - 37 Register Perkara Terpadu & Rekap Dinamis",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,50 +1,15 @@
 import express from 'express';
 import path from 'path';
-import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   app.use(express.json({ limit: '50mb' }));
 
-  // API Endpoint: Save current state permanently into src/data/initialData.ts
-  app.post('/api/save-initial-data', async (req, res) => {
-    try {
-      const { users, registers, fields, records, rekapConfigs } = req.body;
-
-      if (!registers || !records) {
-        return res.status(400).json({ success: false, message: 'Invalid payload.' });
-      }
-
-      const filePath = path.join(process.cwd(), 'src', 'data', 'initialData.ts');
-
-      const fileContent = `import { Register, RegisterField, RecordItem, RekapColumnConfig, User } from '../types';
-
-export const INITIAL_USERS: User[] = ${JSON.stringify(users || [], null, 2)};
-
-export const INITIAL_REGISTERS: Register[] = ${JSON.stringify(registers || [], null, 2)};
-
-export const INITIAL_FIELDS: RegisterField[] = ${JSON.stringify(fields || [], null, 2)};
-
-export const INITIAL_RECORDS: RecordItem[] = ${JSON.stringify(records || [], null, 2)};
-
-export const INITIAL_REKAP_CONFIGS: RekapColumnConfig[] = ${JSON.stringify(rekapConfigs || [], null, 2)};
-`;
-
-      fs.writeFileSync(filePath, fileContent, 'utf-8');
-
-      console.log('✓ Successfully synced current app state to src/data/initialData.ts');
-      return res.json({
-        success: true,
-        message: '✓ Berhasil menyimpan seluruh data & susunan kolom B1–R37 langsung ke KODE SUMBER APLIKASI (initialData.ts)! Data ini akan otomatis tersinkron saat di-publish.',
-      });
-    } catch (err: any) {
-      console.error('Error in /api/save-initial-data:', err);
-      return res.status(500).json({ success: false, message: err?.message || 'Server error saving data.' });
-    }
-  });
+  // Catatan: tidak ada lagi endpoint yang menulis data ke kode sumber.
+  // Seluruh CRUD disimpan di Supabase dari sisi klien (supabase-js).
 
   // Vite Middleware in Dev, Static serving in Production
   if (process.env.NODE_ENV !== 'production') {

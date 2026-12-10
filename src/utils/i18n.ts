@@ -4,7 +4,7 @@ const LANGUAGE_STORAGE_KEY = 'app_language_v1';
 
 export function getLanguage(): Language {
   try {
-    const saved = sessionStorage.getItem(LANGUAGE_STORAGE_KEY);
+    const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (saved === 'en' || saved === 'id') return saved;
   } catch (e) {
     console.error('Failed to get language:', e);
@@ -14,7 +14,7 @@ export function getLanguage(): Language {
 
 export function setLanguage(lang: Language): void {
   try {
-    sessionStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
+    localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
     window.dispatchEvent(new Event('language_changed'));
   } catch (e) {
     console.error('Failed to set language:', e);
@@ -24,8 +24,8 @@ export function setLanguage(lang: Language): void {
 export const translations: Record<Language, Record<string, string>> = {
   id: {
     // Navbar & Header
-    'app.title': 'SI-PRESISI RESKRIM 37',
-    'app.subtitle': 'Sistem Informasi Register & Rekapitulasi Digital • Polri',
+    'app.title': 'SISBINOPS',
+    'app.subtitle': 'Sistem Informasi Pembinaan Operasi • Register & Rekapitulasi Digital Polri',
     'app.logout': 'Keluar',
     'app.role.admin': 'ADMINISTRATOR',
     'app.role.user': 'OPERATOR USER',
@@ -95,8 +95,8 @@ export const translations: Record<Language, Record<string, string>> = {
   },
   en: {
     // Navbar & Header
-    'app.title': 'SI-PRESISI RESKRIM 37',
-    'app.subtitle': 'Digital Register & Recapitulation System • Polri',
+    'app.title': 'SISBINOPS',
+    'app.subtitle': 'Operations Development Information System • Digital Register & Recapitulation Polri',
     'app.logout': 'Sign Out',
     'app.role.admin': 'ADMINISTRATOR',
     'app.role.user': 'OPERATOR USER',

@@ -4,535 +4,439 @@ import {
   RecordItem,
   RekapColumnConfig,
   AuditLog,
+  Role,
   User,
   SearchResult,
 } from '../types';
-import {
-  INITIAL_REGISTERS,
-  INITIAL_FIELDS,
-  INITIAL_RECORDS,
-  INITIAL_REKAP_CONFIGS,
-  INITIAL_USERS,
-} from '../data/initialData';
+import { INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
 import { formatSequenceNumber } from '../utils/sequence';
+import * as db from '../lib/supabase';
 import {
-  isSupabaseConfigured,
-  fetchRecordsFromSupabase,
-  fetchAuditLogsFromSupabase,
-  fetchUsersFromSupabase,
-  fetchRegistersFromSupabase,
-  fetchFieldsFromSupabase,
-  fetchRekapConfigsFromSupabase,
-  syncRecordToSupabase,
-  syncRecordsToSupabase,
-  deleteRecordFromSupabase,
-  deleteRecordsForRegisterFromSupabase,
-  syncAuditLogToSupabase,
-  syncUserToSupabase,
-  syncUsersToSupabase,
-  deleteUserFromSupabase,
-  syncRegisterToSupabase,
-  syncRegistersToSupabase,
-  deleteRegisterFromSupabase,
-  syncFieldsToSupabase,
-  deleteFieldFromSupabase,
-  deleteFieldsForRegisterFromSupabase,
-  syncRekapConfigsToSupabase,
-  deleteRekapConfigFromSupabase,
-  subscribeSupabaseRealtime,
-} from '../lib/supabase';
-import { migrateLegacyLocalStorageToSupabase } from '../lib/legacyMigration';
+  importLegacySnapshotToSupabase,
+  LegacySnapshot,
+  readLegacySnapshot,
+} from '../lib/legacyMigration';
 
-// The auth session id is the ONLY thing kept in the browser (sessionStorage).
-// It is cleared when the tab closes. Business data is never stored locally.
-const SESSION_USER_KEY = 'sipresisi_session_user_id';
+// ---------------------------------------------------------------------------
+// Arsitektur data
+//
+// TIDAK ADA data yang disimpan di browser. Semua tabel (users, registers,
+// fields, records, audit_logs, rekap_configs) dibaca dan ditulis langsung ke
+// Supabase. Memori hanya menampung salinan untuk render; setiap perubahan
+// langsung dikirim ke database dan setiap perangkat menarik data yang sama.
+//
+// Yang tersisa di localStorage hanyalah identitas sesi login (tanpa password)
+// agar pengguna tidak perlu login ulang saat halaman dimuat kembali.
+// ---------------------------------------------------------------------------
+const SESSION_KEY = 'app_session_v2';
+
+/** Kunci lama yang menyimpan data/antrean/tombstone di browser. Dihapus. */
+const LEGACY_DATA_KEYS = [
+  'app_data_users_v4',
+  'app_data_registers_v1',
+  'app_data_fields_v3',
+  'app_data_records_v3',
+  'app_data_rekap_configs_v1',
+  'app_data_audit_logs_v1',
+  'app_data_current_user_v4',
+  'app_data_is_auth_v4',
+  'app_data_sequences_v1',
+  'app_data_deleted_record_ids_v1',
+  'app_data_deleted_register_ids_v1',
+  'app_data_deleted_field_ids_v1',
+  'app_sync_queue_v1',
+  'app_tomb_records_v1',
+  'app_tomb_registers_v1',
+  'app_tomb_fields_v1',
+  'app_tomb_rekap_v1',
+  'app_tomb_users_v1',
+];
+
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 jam
+const POLL_INTERVAL_MS = 5_000;
+const FULL_REFRESH_MS = 60_000;
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
 
-export function subscribeStore(listener: Listener) {
+export function subscribeStore(listener: Listener): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
 
-function notifyListeners() {
-  listeners.forEach((fn) => fn());
+let notifyScheduled = false;
+function notifyListeners(): void {
+  if (notifyScheduled) return;
+  notifyScheduled = true;
+  const run = () => {
+    notifyScheduled = false;
+    listeners.forEach((fn) => {
+      try {
+        fn();
+      } catch (e) {
+        console.error('Store listener error:', e);
+      }
+    });
+  };
+  if (typeof queueMicrotask === 'function') queueMicrotask(run);
+  else setTimeout(run, 0);
 }
 
-function buildDefaultFields(registerId: string): RegisterField[] {
-  return [
-    { id: `f_${registerId}_1`, registerId, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-    { id: `f_${registerId}_2`, registerId, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-    { id: `f_${registerId}_3`, registerId, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-    { id: `f_${registerId}_4`, registerId, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
-    { id: `f_${registerId}_5`, registerId, fieldKey: 'uraian', fieldLabel: 'URAIAN / KASUS / PERKARA', fieldType: 'text', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-    { id: `f_${registerId}_6`, registerId, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 6, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
-  ];
+function readSessionRaw(): SessionInfo | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as SessionInfo) : null;
+  } catch {
+    return null;
+  }
 }
 
-interface RemoteData {
+function writeSessionRaw(session: SessionInfo | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (session) localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else localStorage.removeItem(SESSION_KEY);
+  } catch (e) {
+    console.error('Gagal menyimpan sesi:', e);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tipe publik
+// ---------------------------------------------------------------------------
+export interface SessionInfo {
+  userId: string;
+  name: string;
+  email: string;
+  role: Role;
+  token: string;
+  expiresAt: number;
+}
+
+export interface LoginResult {
+  success: boolean;
+  message: string;
+  user?: User;
+  needsMigration?: boolean;
+}
+
+export interface SyncState {
+  configured: boolean;
+  online: boolean;
+  tablesReady: boolean;
+  authReady: boolean;
+  pending: number;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+
+interface StoreState {
   users: User[];
   registers: Register[];
   fields: RegisterField[];
   records: RecordItem[];
-  rekapConfigs: RekapColumnConfig[];
-  auditLogs: AuditLog[];
+  rekap: RekapColumnConfig[];
+  audit: AuditLog[];
 }
 
-/**
- * Supabase-backed application store.
- *
- * Supabase is the single source of truth. The store keeps an in-memory cache so
- * existing synchronous getters continue to work, and every mutation is written
- * straight to Supabase. localStorage is never used as a database.
- */
+const emptyState = (): StoreState => ({
+  users: [],
+  registers: [],
+  fields: [],
+  records: [],
+  rekap: [],
+  audit: [],
+});
+
+const randomToken = (): string => {
+  try {
+    const buf = new Uint8Array(24);
+    crypto.getRandomValues(buf);
+    return Array.from(buf)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Store
+// ---------------------------------------------------------------------------
 class DataStore {
-  private users: User[] = [];
-  private registers: Register[] = [];
-  private fields: RegisterField[] = [];
-  private records: RecordItem[] = [];
-  private rekapConfigs: RekapColumnConfig[] = [];
-  private auditLogs: AuditLog[] = [];
+  private state: StoreState = emptyState();
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
+  private pollTimer: any = null;
+  private pollTick = 0;
+  private refreshTimer: any = null;
+  private realtimeOff: (() => void) | null = null;
+  private cursor: string | null = null;
+  private lastFullRefreshAt = 0;
+  private health: db.DatabaseHealth | null = null;
+  private legacySnapshot: LegacySnapshot | null = null;
+  private sync: SyncState = {
+    configured: db.isSupabaseConfigured(),
+    online: false,
+    tablesReady: false,
+    authReady: false,
+    pending: 0,
+    lastSyncAt: null,
+    lastError: null,
+  };
 
-  private currentUserId: string | null = null;
-  private ready = false;
-  private usingFallback = false;
-  private syncError: string | null = null;
-
-  private initializing: Promise<void> | null = null;
-  private refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollTimer: ReturnType<typeof setInterval> | null = null;
-  private realtimeUnsub: (() => void) | null = null;
-  private pendingWrites = 0;
-  private refreshQueued = false;
-  private mutationVersion = 0;
-
-  // -------------------------------------------------------------------------
-  // Lifecycle / status
-  // -------------------------------------------------------------------------
-
-  isReady(): boolean {
-    return this.ready;
+  constructor() {
+    // Read, but do not delete, data from older browser-only versions. It is
+    // removed only after a successful upload to Supabase.
+    this.legacySnapshot = readLegacySnapshot();
   }
 
-  isUsingFallback(): boolean {
-    return this.usingFallback;
-  }
-
-  getSyncError(): string | null {
-    return this.syncError;
-  }
-
-  async initialize(): Promise<void> {
-    if (this.ready) return;
-    if (!this.initializing) {
-      this.initializing = this.doInitialize();
+  /** Buang seluruh data lama yang dulu disimpan di browser. */
+  private purgeLegacyStorage(): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      LEGACY_DATA_KEYS.forEach((k) => localStorage.removeItem(k));
+      this.legacySnapshot = null;
+    } catch (e) {
+      console.warn('Pembersihan storage lama gagal:', e);
     }
-    return this.initializing;
   }
 
-  private async doInitialize(): Promise<void> {
-    this.currentUserId = this.readSessionUserId();
+  /**
+   * Move data from the legacy browser database into Supabase before the old
+   * keys are deleted.
+   *
+   * - If the database already has a register catalog, Supabase wins and the
+   *   stale browser copy is discarded.
+   * - If the database is empty, the legacy catalog and records are uploaded,
+   *   then the browser copy is removed.
+   * - If Supabase is not configured or the SQL install has not run, the
+   *   browser copy is kept so the migration can be retried later.
+   */
+  private async migrateLegacyDataIfPossible(): Promise<void> {
+    if (!this.legacySnapshot) {
+      this.purgeLegacyStorage();
+      return;
+    }
+    if (!db.isSupabaseConfigured()) return;
 
-    if (!isSupabaseConfigured()) {
-      this.loadBundledFallback();
-      this.usingFallback = true;
-      this.syncError =
-        'Supabase belum dikonfigurasi. Atur VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY, lalu jalankan migration SQL.';
-      this.ready = true;
+    const health = await db.checkDatabaseHealth();
+    if (!health.reachable) return;
+
+    const coreTables = ['users', 'registers', 'fields', 'records'] as const;
+    if (coreTables.some((table) => !health.tables[table])) return;
+
+    const remoteRegisters = await db.fetchRegistersFromSupabase();
+    if (remoteRegisters === null) return;
+
+    if (remoteRegisters.length > 0) {
+      // Database sudah berisi katalog: data pusat yang menang.
+      this.purgeLegacyStorage();
+      return;
+    }
+
+    const migrated = await importLegacySnapshotToSupabase(this.legacySnapshot);
+    if (migrated) {
+      this.purgeLegacyStorage();
+    } else {
+      this.sync.lastError =
+        'Migrasi data lama ke database gagal. Data browser dipertahankan; muat ulang halaman untuk mencoba lagi.';
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Auth (sesi hanya identitas; password tidak pernah disimpan)
+  // -------------------------------------------------------------------------
+  getSession(): SessionInfo | null {
+    const s = readSessionRaw();
+    if (!s || !s.userId || !s.expiresAt) return null;
+    if (Date.now() > s.expiresAt) {
+      writeSessionRaw(null);
       notifyListeners();
-      this.initializing = null;
-      return;
-    }
-
-    try {
-      let data = await this.fetchRemoteData();
-
-      // One-time migration from the legacy localStorage database. Only runs
-      // when Supabase is still completely empty, so remote data is safe.
-      const isCompletelyEmpty =
-        data.users.length === 0 &&
-        data.registers.length === 0 &&
-        data.fields.length === 0 &&
-        data.records.length === 0;
-
-      if (isCompletelyEmpty) {
-        const migrated = await migrateLegacyLocalStorageToSupabase();
-        if (migrated) {
-          data = await this.fetchRemoteData();
-        }
-      }
-
-      // First-run bootstrap from the bundled default dataset.
-      const isFreshDatabase =
-        data.users.length === 0 && data.registers.length === 0 && data.records.length === 0;
-
-      if (isFreshDatabase) {
-        // registers must exist before fields (foreign key), so seed in stages.
-        await Promise.all([
-          syncUsersToSupabase(INITIAL_USERS),
-          syncRegistersToSupabase(INITIAL_REGISTERS),
-        ]);
-        await Promise.all([
-          syncFieldsToSupabase(INITIAL_FIELDS),
-          syncRekapConfigsToSupabase(INITIAL_REKAP_CONFIGS),
-          syncRecordsToSupabase(INITIAL_RECORDS),
-        ]);
-        data = {
-          users: INITIAL_USERS,
-          registers: INITIAL_REGISTERS,
-          fields: INITIAL_FIELDS,
-          records: INITIAL_RECORDS,
-          rekapConfigs: INITIAL_REKAP_CONFIGS,
-          auditLogs: [],
-        };
-      } else {
-        // Repair partially seeded tables without touching existing rows.
-        if (data.users.length === 0) {
-          await syncUsersToSupabase(INITIAL_USERS);
-          data.users = INITIAL_USERS;
-        }
-        if (data.registers.length === 0) {
-          await syncRegistersToSupabase(INITIAL_REGISTERS);
-          data.registers = INITIAL_REGISTERS;
-        }
-        if (data.fields.length === 0) {
-          await syncFieldsToSupabase(INITIAL_FIELDS);
-          data.fields = INITIAL_FIELDS;
-        }
-        if (data.rekapConfigs.length === 0) {
-          await syncRekapConfigsToSupabase(INITIAL_REKAP_CONFIGS);
-          data.rekapConfigs = INITIAL_REKAP_CONFIGS;
-        }
-      }
-
-      this.applyRemoteData(data);
-      this.usingFallback = false;
-      this.syncError = null;
-      this.startRealtime();
-      this.startPolling();
-    } catch (err) {
-      console.error('Supabase initialization failed:', err);
-      this.loadBundledFallback();
-      this.usingFallback = true;
-      this.syncError =
-        'Gagal terhubung ke Supabase. Pastikan URL/Key benar dan migration SQL sudah dijalankan.';
-    } finally {
-      this.ready = true;
-      this.initializing = null;
-      notifyListeners();
-    }
-  }
-
-  /** Re-fetch everything from Supabase and update the in-memory cache. */
-  async refresh(): Promise<void> {
-    if (!isSupabaseConfigured()) return;
-
-    // Do not overwrite optimistic state while writes are still in flight.
-    if (this.pendingWrites > 0) {
-      this.refreshQueued = true;
-      return;
-    }
-
-    const versionAtStart = this.mutationVersion;
-
-    try {
-      const data = await this.fetchRemoteData();
-
-      // A local mutation happened while fetching; discard this snapshot and
-      // fetch again so optimistic changes are not lost.
-      if (this.mutationVersion !== versionAtStart) {
-        this.scheduleRefresh(300);
-        return;
-      }
-
-      const changed = this.applyRemoteData(data);
-      if (changed) {
-        this.syncError = null;
-        notifyListeners();
-      }
-    } catch (err) {
-      console.error('Supabase refresh failed:', err);
-    }
-  }
-
-  private scheduleRefresh(delay = 300): void {
-    if (!isSupabaseConfigured()) return;
-    if (this.pendingWrites > 0) {
-      this.refreshQueued = true;
-      return;
-    }
-    if (this.refreshTimer) return;
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = null;
-      void this.refresh();
-    }, delay);
-  }
-
-  private startRealtime(): void {
-    if (this.realtimeUnsub) return;
-    this.realtimeUnsub = subscribeSupabaseRealtime(() => this.scheduleRefresh());
-  }
-
-  private startPolling(): void {
-    if (typeof window === 'undefined' || this.pollTimer) return;
-    // Realtime is primary; polling is a safety net for missed events.
-    this.pollTimer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-      void this.refresh();
-    }, 15000);
-
-    window.addEventListener('focus', () => void this.refresh());
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') void this.refresh();
-    });
-  }
-
-  /** Keep old name used by the setup modal: connect + initial sync. */
-  async initSupabaseSync(): Promise<void> {
-    this.ready = false;
-    this.initializing = null;
-    notifyListeners();
-    await this.initialize();
-    await this.refresh();
-  }
-
-  /** Kept for backwards compatibility with the setup modal. */
-  async pollSupabaseData(): Promise<void> {
-    await this.refresh();
-  }
-
-  private async fetchRemoteData(): Promise<RemoteData> {
-    const [users, registers, fields, records, rekapConfigs, auditLogs] = await Promise.all([
-      fetchUsersFromSupabase(),
-      fetchRegistersFromSupabase(),
-      fetchFieldsFromSupabase(),
-      fetchRecordsFromSupabase(),
-      fetchRekapConfigsFromSupabase(),
-      fetchAuditLogsFromSupabase(),
-    ]);
-
-    if (users === null || registers === null || fields === null || records === null) {
-      throw new Error(
-        'Tabel Supabase tidak lengkap. Jalankan migration SQL (users, registers, fields, records).'
-      );
-    }
-
-    return {
-      users,
-      registers,
-      fields,
-      // Ignore legacy rows that older builds stored inside the records table.
-      records: records.filter((r) => !String(r.registerId).startsWith('_sys_')),
-      // These tables may be missing on older deployments; degrade gracefully.
-      rekapConfigs: rekapConfigs ?? [],
-      auditLogs: auditLogs ?? [],
-    };
-  }
-
-  private applyRemoteData(data: RemoteData): boolean {
-    let changed =
-      JSON.stringify(this.users) !== JSON.stringify(data.users) ||
-      JSON.stringify(this.registers) !== JSON.stringify(data.registers) ||
-      JSON.stringify(this.fields) !== JSON.stringify(data.fields) ||
-      JSON.stringify(this.records) !== JSON.stringify(data.records) ||
-      JSON.stringify(this.rekapConfigs) !== JSON.stringify(data.rekapConfigs) ||
-      JSON.stringify(this.auditLogs) !== JSON.stringify(data.auditLogs);
-
-    this.users = data.users;
-    this.registers = data.registers;
-    this.fields = data.fields;
-    this.records = data.records;
-    this.rekapConfigs = data.rekapConfigs;
-    this.auditLogs = data.auditLogs;
-
-    // If the signed-in account was removed remotely, end the session.
-    if (this.currentUserId && !this.users.some((u) => u.id === this.currentUserId)) {
-      this.currentUserId = null;
-      this.writeSessionUserId(null);
-      changed = true;
-    }
-
-    return changed;
-  }
-
-  private loadBundledFallback(): void {
-    this.users = INITIAL_USERS;
-    this.registers = INITIAL_REGISTERS;
-    this.fields = INITIAL_FIELDS;
-    this.records = INITIAL_RECORDS;
-    this.rekapConfigs = INITIAL_REKAP_CONFIGS;
-    this.auditLogs = [];
-  }
-
-  // Best-effort write-through. Optimistic UI stays, and a failed write triggers
-  // a refresh so the UI converges back to the authoritative Supabase state.
-  private persistWrite(task: Promise<boolean>, label: string): void {
-    if (!isSupabaseConfigured()) return;
-
-    this.pendingWrites += 1;
-    this.mutationVersion += 1;
-
-    void task
-      .then((ok) => {
-        if (!ok) {
-          this.syncError = `Gagal menyimpan ${label} ke Supabase.`;
-          notifyListeners();
-          this.scheduleRefresh(1000);
-        }
-      })
-      .catch((err) => {
-        console.error(`Failed to persist ${label}:`, err);
-        this.syncError = `Gagal menyimpan ${label} ke Supabase.`;
-        notifyListeners();
-        this.scheduleRefresh(1000);
-      })
-      .finally(() => {
-        this.pendingWrites = Math.max(0, this.pendingWrites - 1);
-        if (this.pendingWrites === 0 && this.refreshQueued) {
-          this.refreshQueued = false;
-          this.scheduleRefresh(150);
-        }
-      });
-  }
-
-  // -------------------------------------------------------------------------
-  // Session
-  // -------------------------------------------------------------------------
-
-  private readSessionUserId(): string | null {
-    try {
-      if (typeof sessionStorage === 'undefined') return null;
-      return sessionStorage.getItem(SESSION_USER_KEY);
-    } catch {
       return null;
     }
-  }
-
-  private writeSessionUserId(id: string | null): void {
-    try {
-      if (typeof sessionStorage === 'undefined') return;
-      if (id) sessionStorage.setItem(SESSION_USER_KEY, id);
-      else sessionStorage.removeItem(SESSION_USER_KEY);
-    } catch {
-      // ignore
-    }
+    return s;
   }
 
   isAuthenticated(): boolean {
-    return this.getCurrentUser() !== null;
+    return this.getSession() !== null;
   }
 
   getCurrentUser(): User | null {
-    if (!this.currentUserId) return null;
-    return this.users.find((u) => u.id === this.currentUserId) || null;
+    const session = this.getSession();
+    if (!session) return null;
+    const inDb = this.state.users.find((u) => u.id === session.userId);
+    if (inDb) return inDb;
+    return {
+      id: session.userId,
+      name: session.name,
+      email: session.email,
+      role: session.role,
+    };
   }
 
   setCurrentUser(user: User): void {
-    this.currentUserId = user.id;
-    this.writeSessionUserId(user.id);
+    const session = this.getSession();
+    if (!session || session.userId !== user.id) return;
+    writeSessionRaw({
+      ...session,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+    });
     notifyListeners();
   }
 
-  login(email: string, password?: string): { success: boolean; message: string; user?: User } {
-    const targetUser = this.users.find(
-      (u) => u.email.toLowerCase().trim() === email.toLowerCase().trim()
-    );
-
-    if (!targetUser) {
-      return { success: false, message: 'Username tidak terdaftar dalam sistem!' };
+  async login(loginName: string, password: string): Promise<LoginResult> {
+    const login = (loginName || '').trim();
+    if (!login || !password) {
+      return { success: false, message: 'Username dan password wajib diisi.' };
+    }
+    if (!db.isSupabaseConfigured()) {
+      return {
+        success: false,
+        message: 'Sistem belum siap. Silakan hubungi administrator unit.',
+      };
     }
 
-    if (password && targetUser.password && password !== targetUser.password) {
-      return { success: false, message: 'Kata sandi / Password salah!' };
+    let result = await db.loginWithPassword(login, password);
+    if (!result.ok && result.needsMigration) {
+      result = await this.legacyLogin(login, password);
     }
 
-    this.setCurrentUser(targetUser);
-    this.addAuditLog(
-      'CREATE',
-      'AUTH',
-      targetUser.id,
-      `User ${targetUser.name} (${targetUser.role}) berhasil masuk ke dalam sistem.`
-    );
+    if (!result.ok || !result.user) {
+      return {
+        success: false,
+        message: result.error || 'Login gagal.',
+        needsMigration: result.needsMigration,
+      };
+    }
 
-    return { success: true, message: 'Berhasil login!', user: targetUser };
-  }
+    const user = result.user;
+    const session: SessionInfo = {
+      userId: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      token: randomToken(),
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    };
+    writeSessionRaw(session);
 
-  loginAsUser(user: User): void {
-    this.setCurrentUser(user);
+    const idx = this.state.users.findIndex((u) => u.id === user.id);
+    if (idx === -1) this.state.users = [...this.state.users, user];
+    else this.state.users[idx] = { ...this.state.users[idx], ...user };
+
     this.addAuditLog(
       'CREATE',
       'AUTH',
       user.id,
-      `User ${user.name} (${user.role}) berhasil masuk melalui Quick Login Demo.`
+      `User ${user.name} (${user.role}) berhasil masuk ke sistem.`
     );
+    notifyListeners();
+    return { success: true, message: 'Berhasil login.', user };
+  }
+
+  /** Jalur transisi sebelum SQL keamanan dijalankan di Supabase. */
+  private async legacyLogin(login: string, password: string): Promise<db.AuthResult> {
+    const client = db.getSupabaseClient();
+    if (!client)
+      return { ok: false, error: 'Sistem belum siap. Silakan hubungi administrator unit.' };
+    const { data, error } = await client
+      .from('users')
+      .select('id,name,email,role,nrp,department,password')
+      .ilike('email', login)
+      .maybeSingle();
+
+    if (error) {
+      return {
+        ok: false,
+        needsMigration: true,
+        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
+      };
+    }
+    if (!data || data.password !== password) {
+      return { ok: false, error: 'Username atau password salah.' };
+    }
+    return {
+      ok: true,
+      user: {
+        id: data.id,
+        name: data.name,
+        email: data.email,
+        role: data.role,
+        nrp: data.nrp || undefined,
+        department: data.department || undefined,
+      },
+    };
   }
 
   logout(): void {
-    const currentUser = this.getCurrentUser();
-    if (currentUser) {
-      this.addAuditLog(
-        'DELETE',
-        'AUTH',
-        currentUser.id,
-        `User ${currentUser.name} keluar dari sistem.`
-      );
+    const user = this.getCurrentUser();
+    if (user) {
+      this.addAuditLog('DELETE', 'AUTH', user.id, `User ${user.name} keluar dari sistem.`);
     }
-    this.currentUserId = null;
-    this.writeSessionUserId(null);
+    writeSessionRaw(null);
     notifyListeners();
   }
 
   // -------------------------------------------------------------------------
   // Users
   // -------------------------------------------------------------------------
-
   getUsers(): User[] {
-    return [...this.users];
+    return this.state.users;
   }
 
   updateUser(userId: string, updatedFields: Partial<User>): boolean {
-    const idx = this.users.findIndex((u) => u.id === userId);
+    const idx = this.state.users.findIndex((u) => u.id === userId);
     if (idx === -1) return false;
 
-    const updated = { ...this.users[idx], ...updatedFields };
-    this.users[idx] = updated;
-    notifyListeners();
+    const password = updatedFields.password;
+    const { password: _ignored, ...safeFields } = updatedFields;
+    const updated: User = { ...this.state.users[idx], ...safeFields };
+    delete (updated as any).password;
+    this.state.users = this.state.users.map((u, i) => (i === idx ? updated : u));
 
-    this.persistWrite(syncUserToSupabase(updated), 'data user');
+    void this.persistUser(updated);
+    if (password) void this.setUserPassword(userId, password);
+    if (this.getSession()?.userId === userId) this.setCurrentUser(updated);
 
     this.addAuditLog(
       'UPDATE',
       'USER_SETTING',
       userId,
-      `Admin mengubah data/password akun user: ${updated.name} (${updated.email})`
+      `Admin mengubah data${password ? ' & password ' : ' '}akun user: ${updated.name} (${updated.email})`
     );
-
+    notifyListeners();
     return true;
   }
 
-  addUser(newUser: Partial<User>): User {
-    const baseEmail = (newUser.email || `user_${Date.now()}`).trim();
-    const emailTaken = this.users.some(
-      (u) => u.email.toLowerCase().trim() === baseEmail.toLowerCase()
-    );
+  /** Set password lewat RPC; password tidak pernah disimpan di klien. */
+  async setUserPassword(userId: string, password: string): Promise<boolean> {
+    if (!db.isSupabaseConfigured()) return false;
+    const ok = await db.setPasswordInSupabase(userId, password);
+    if (!ok) this.setSyncError('Gagal mengganti password di database.');
+    return ok;
+  }
 
+  addUser(newUser: Partial<User>): User {
     const created: User = {
       id: `usr_${Date.now()}`,
       name: newUser.name || 'User Baru',
-      email: emailTaken ? `${baseEmail}_${Date.now()}` : baseEmail,
+      email: (newUser.email || `user_${Date.now()}`).trim(),
       role: newUser.role || 'USER',
-      nrp: newUser.nrp || '8500000',
-      department: newUser.department || 'Petugas Operator Reskrim',
-      password: newUser.password || 'user123',
+      nrp: newUser.nrp || undefined,
+      department: newUser.department || undefined,
     };
 
-    this.users.push(created);
-    notifyListeners();
-
-    this.persistWrite(syncUserToSupabase(created), 'akun user baru');
+    this.state.users = [...this.state.users, created];
+    void this.persistUser(created);
+    if (newUser.password) void this.setUserPassword(created.id, newUser.password);
 
     this.addAuditLog(
       'CREATE',
@@ -540,22 +444,18 @@ class DataStore {
       created.id,
       `Admin membuat akun user baru: ${created.name} (${created.email})`
     );
-
+    notifyListeners();
     return created;
   }
 
   deleteUser(userId: string): boolean {
-    const target = this.users.find((u) => u.id === userId);
+    const target = this.state.users.find((u) => u.id === userId);
     if (!target) return false;
 
-    this.users = this.users.filter((u) => u.id !== userId);
-    if (this.currentUserId === userId) {
-      this.currentUserId = null;
-      this.writeSessionUserId(null);
-    }
-    notifyListeners();
-
-    this.persistWrite(deleteUserFromSupabase(userId), 'penghapusan user');
+    this.state.users = this.state.users.filter((u) => u.id !== userId);
+    void db.deleteUserFromSupabase(userId).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus akun di database.');
+    });
 
     this.addAuditLog(
       'DELETE',
@@ -563,40 +463,44 @@ class DataStore {
       userId,
       `Admin menghapus akun user: ${target.name} (${target.email})`
     );
-
+    notifyListeners();
     return true;
+  }
+
+  private async persistUser(user: User): Promise<void> {
+    const ok = await db.upsertUserToSupabase(user);
+    if (!ok) this.failAndReload('Gagal menyimpan akun ke database.');
   }
 
   // -------------------------------------------------------------------------
   // Registers
   // -------------------------------------------------------------------------
-
   getRegisters(): Register[] {
-    return [...this.registers].sort((a, b) => a.displayOrder - b.displayOrder);
+    return [...this.state.registers].sort((a, b) => a.displayOrder - b.displayOrder);
   }
 
   getRegisterByCode(code: string): Register | undefined {
-    return this.registers.find((r) => r.code === code || r.id === code);
+    return this.state.registers.find((r) => r.code === code || r.id === code);
   }
 
   updateRegister(codeOrId: string, updatedData: Partial<Register>): boolean {
-    const idx = this.registers.findIndex(
+    const idx = this.state.registers.findIndex(
       (r) => r.code === codeOrId || r.id === codeOrId
     );
     if (idx === -1) return false;
 
-    const oldReg = this.registers[idx];
+    const oldReg = this.state.registers[idx];
     const updatedReg: Register = {
       ...oldReg,
       ...updatedData,
       id: oldReg.id,
       code: updatedData.code ? updatedData.code.trim().toUpperCase() : oldReg.code,
     };
+    this.state.registers = this.state.registers.map((r, i) => (i === idx ? updatedReg : r));
 
-    this.registers[idx] = updatedReg;
-    notifyListeners();
-
-    this.persistWrite(syncRegisterToSupabase(updatedReg), 'data register');
+    void db.upsertRegistersToSupabase([updatedReg]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan register ke database.');
+    });
 
     this.addAuditLog(
       'UPDATE',
@@ -604,7 +508,7 @@ class DataStore {
       undefined,
       `Mengubah nama/detail register ${updatedReg.code}: "${oldReg.name}" -> "${updatedReg.name}"`
     );
-
+    notifyListeners();
     return true;
   }
 
@@ -616,17 +520,16 @@ class DataStore {
   }): { success: boolean; register?: Register; message?: string } {
     let code = newRegData.code?.trim().toUpperCase();
     if (!code) {
-      const rCodes = this.registers
+      const rCodes = this.getRegisters()
         .map((r) => r.code)
         .filter((c) => /^R\d+$/i.test(c))
         .map((c) => parseInt(c.replace(/^R/i, ''), 10))
         .filter((num) => !isNaN(num));
-
       const maxR = rCodes.length > 0 ? Math.max(...rCodes) : 37;
       code = `R${maxR + 1}`;
     }
 
-    if (this.registers.some((r) => r.code === code || r.id === code)) {
+    if (this.getRegisters().some((r) => r.code === code || r.id === code)) {
       return {
         success: false,
         message: `Kode register "${code}" sudah ada dalam sistem! Gunakan kode lain (misal R38, R39).`,
@@ -639,26 +542,26 @@ class DataStore {
       name: newRegData.name.trim(),
       category: newRegData.category || 'Register Tambahan',
       description: newRegData.description?.trim() || undefined,
-      displayOrder: this.registers.length + 1,
+      displayOrder: this.state.registers.length + 1,
       isActive: true,
     };
 
-    const newFields: RegisterField[] = buildDefaultFields(code).map((f, idx) => ({
-      ...f,
-      displayOrder: idx + 1,
-    }));
+    const newFields: RegisterField[] = [
+      { id: `f_${code}_1`, registerId: code, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+      { id: `f_${code}_2`, registerId: code, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+      { id: `f_${code}_3`, registerId: code, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+      { id: `f_${code}_4`, registerId: code, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+      { id: `f_${code}_5`, registerId: code, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
+    ];
 
-    this.registers.push(newReg);
-    this.fields.push(...newFields);
-    notifyListeners();
+    this.state.registers = [...this.state.registers, newReg];
+    this.state.fields = [...this.state.fields, ...newFields];
 
-    // Serialize: the register row must exist before its fields (FK).
-    this.persistWrite(
-      syncRegisterToSupabase(newReg).then((ok) =>
-        ok ? syncFieldsToSupabase(newFields) : false
-      ),
-      'register baru'
-    );
+    void (async () => {
+      const okReg = await db.upsertRegistersToSupabase([newReg]);
+      const okFields = await db.upsertFieldsToSupabase(newFields);
+      if (!okReg || !okFields) this.failAndReload('Gagal menyimpan register baru ke database.');
+    })();
 
     this.addAuditLog(
       'CREATE',
@@ -666,23 +569,25 @@ class DataStore {
       undefined,
       `Menambahkan buku register baru [${code}]: "${newReg.name}"`
     );
-
+    notifyListeners();
     return { success: true, register: newReg };
   }
 
   deleteRegister(codeOrId: string): boolean {
-    const reg = this.registers.find((r) => r.code === codeOrId || r.id === codeOrId);
-    if (!reg) return false;
+    const idx = this.state.registers.findIndex(
+      (r) => r.code === codeOrId || r.id === codeOrId
+    );
+    if (idx === -1) return false;
 
-    this.registers = this.registers.filter((r) => r.id !== reg.id);
-    this.fields = this.fields.filter((f) => f.registerId !== reg.id);
-    this.records = this.records.filter((r) => r.registerId !== reg.id);
-    notifyListeners();
+    const reg = this.state.registers[idx];
+    const regKey = reg.id || reg.code;
 
-    // Fields cascade in the DB, but delete them explicitly for older schemas.
-    this.persistWrite(deleteRecordsForRegisterFromSupabase(reg.id), 'data register');
-    this.persistWrite(deleteFieldsForRegisterFromSupabase(reg.id), 'kolom register');
-    this.persistWrite(deleteRegisterFromSupabase(reg.id), 'penghapusan register');
+    this.state.registers = this.state.registers.filter((_, i) => i !== idx);
+    this.state.fields = this.state.fields.filter((f) => f.registerId !== regKey);
+
+    void db.deleteRegisterFromSupabase(regKey).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus register di database.');
+    });
 
     this.addAuditLog(
       'DELETE',
@@ -690,35 +595,32 @@ class DataStore {
       undefined,
       `Menghapus buku register [${reg.code}]: "${reg.name}"`
     );
-
+    notifyListeners();
     return true;
   }
 
   // -------------------------------------------------------------------------
-  // Fields / columns
+  // Fields
   // -------------------------------------------------------------------------
-
-  getAllFields(): RegisterField[] {
-    return [...this.fields];
-  }
-
   getFieldsByRegisterId(registerId: string): RegisterField[] {
-    const found = this.fields
+    const found = this.state.fields
       .filter((f) => f.registerId === registerId && f.isActive)
       .sort((a, b) => a.displayOrder - b.displayOrder);
-
     if (found.length > 0) return found;
 
-    const bundled = INITIAL_FIELDS.filter(
-      (f) => f.registerId === registerId && f.isActive
-    );
-    if (bundled.length > 0) return [...bundled].sort((a, b) => a.displayOrder - b.displayOrder);
+    if (!this.initialized) {
+      return INITIAL_FIELDS.filter((f) => f.registerId === registerId && f.isActive);
+    }
+    return [];
+  }
 
-    return buildDefaultFields(registerId);
+  getAllFields(): RegisterField[] {
+    return this.state.fields;
   }
 
   saveFieldsForRegister(registerId: string, fields: RegisterField[]): void {
-    const oldRegFields = this.fields.filter((f) => f.registerId === registerId);
+    const oldRegFields = this.state.fields.filter((f) => f.registerId === registerId);
+    const otherFields = this.state.fields.filter((f) => f.registerId !== registerId);
 
     const normalized = fields.map((f, idx) => ({
       ...f,
@@ -730,16 +632,17 @@ class DataStore {
     const newIds = new Set(normalized.map((f) => f.id));
     const removed = oldRegFields.filter((f) => !newIds.has(f.id));
 
-    this.fields = [
-      ...this.fields.filter((f) => f.registerId !== registerId),
-      ...normalized,
-    ];
-    notifyListeners();
+    this.state.fields = [...otherFields, ...normalized];
 
-    this.persistWrite(syncFieldsToSupabase(normalized), 'struktur kolom');
-    removed.forEach((f) => {
-      this.persistWrite(deleteFieldFromSupabase(f.id), 'penghapusan kolom');
-    });
+    void (async () => {
+      const okUpsert = await db.upsertFieldsToSupabase(normalized);
+      const deleteResults = await Promise.all(
+        removed.map((f) => db.deleteFieldFromSupabase(f.id))
+      );
+      if (!okUpsert || deleteResults.some((ok) => !ok)) {
+        this.failAndReload('Gagal menyimpan struktur kolom ke database.');
+      }
+    })();
 
     this.addAuditLog(
       'REKAP_CONFIG',
@@ -747,14 +650,21 @@ class DataStore {
       undefined,
       `Memperbarui struktur ${fields.length} kolom untuk Register ${registerId}`
     );
+    notifyListeners();
   }
 
   resetFieldsToDefault(registerId: string): RegisterField[] {
-    const bundled = INITIAL_FIELDS.filter((f) => f.registerId === registerId);
-    const targetFields =
-      bundled.length > 0
-        ? [...bundled].sort((a, b) => a.displayOrder - b.displayOrder)
-        : buildDefaultFields(registerId);
+    const defaultFields = INITIAL_FIELDS.filter((f) => f.registerId === registerId);
+    const targetFields: RegisterField[] = defaultFields.length
+      ? defaultFields
+      : [
+          { id: `f_${registerId}_1`, registerId, fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+          { id: `f_${registerId}_2`, registerId, fieldKey: 'no_surat', fieldLabel: 'NO. SURAT / BERKAS / LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+          { id: `f_${registerId}_3`, registerId, fieldKey: 'tanggal', fieldLabel: 'TANGGAL', fieldType: 'date', displayOrder: 3, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+          { id: `f_${registerId}_4`, registerId, fieldKey: 'nama_subjek', fieldLabel: 'NAMA SUBJEK / TSK / PEMOHON', fieldType: 'text', displayOrder: 4, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
+          { id: `f_${registerId}_5`, registerId, fieldKey: 'uraian', fieldLabel: 'URAIAN / KASUS / PERKARA', fieldType: 'text', displayOrder: 5, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
+          { id: `f_${registerId}_6`, registerId, fieldKey: 'keterangan', fieldLabel: 'KETERANGAN', fieldType: 'textarea', displayOrder: 6, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },
+        ];
 
     this.saveFieldsForRegister(registerId, targetFields);
     return targetFields;
@@ -765,36 +675,851 @@ class DataStore {
       ...field,
       id: `f_${field.registerId}_${Date.now()}`,
     };
-
-    this.fields.push(newField);
+    this.state.fields = [...this.state.fields, newField];
+    void db.upsertFieldsToSupabase([newField]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan kolom baru ke database.');
+    });
     notifyListeners();
-
-    this.persistWrite(syncFieldsToSupabase([newField]), 'kolom baru');
     return newField;
   }
 
   updateField(updatedField: RegisterField): void {
-    const idx = this.fields.findIndex((f) => f.id === updatedField.id);
+    const idx = this.state.fields.findIndex((f) => f.id === updatedField.id);
     if (idx === -1) return;
-
-    this.fields[idx] = updatedField;
+    this.state.fields = this.state.fields.map((f, i) => (i === idx ? updatedField : f));
+    void db.upsertFieldsToSupabase([updatedField]).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan kolom ke database.');
+    });
     notifyListeners();
-
-    this.persistWrite(syncFieldsToSupabase([updatedField]), 'kolom');
   }
 
   deleteField(fieldId: string): void {
-    this.fields = this.fields.filter((f) => f.id !== fieldId);
+    this.state.fields = this.state.fields.filter((f) => f.id !== fieldId);
+    void db.deleteFieldFromSupabase(fieldId).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus kolom di database.');
+    });
     notifyListeners();
-
-    this.persistWrite(deleteFieldFromSupabase(fieldId), 'penghapusan kolom');
   }
 
   // -------------------------------------------------------------------------
   // Records
   // -------------------------------------------------------------------------
+  getAllRecords(): RecordItem[] {
+    return this.state.records.filter((r) => !r.deletedAt);
+  }
 
-  // Helper to find the main key field name for a register.
+  getRecords(registerId: string): RecordItem[] {
+    return this.getAllRecords()
+      .filter((r) => r.registerId === registerId)
+      .sort((a, b) => {
+        const seqA =
+          a.values?._sequence_number ?? parseInt(String(a.values?.no_urut || '0'), 10) ?? 0;
+        const seqB =
+          b.values?._sequence_number ?? parseInt(String(b.values?.no_urut || '0'), 10) ?? 0;
+        if (seqA !== seqB) return seqA - seqB;
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      });
+  }
+
+  getRecordById(recordId: string): RecordItem | undefined {
+    return this.state.records.find((r) => r.id === recordId && !r.deletedAt);
+  }
+
+  getRegisterNextSequenceNumber(registerId: string): { nextNum: number; formatted: string } {
+    const active = this.state.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
+    const used = new Set<number>();
+    let minVal = Infinity;
+
+    active.forEach((rec) => {
+      const rawSeq = rec.values?._sequence_number;
+      let parsed = typeof rawSeq === 'number' && !isNaN(rawSeq) ? rawSeq : 0;
+      if (!parsed && rec.values?.no_urut) {
+        parsed = parseInt(String(rec.values.no_urut).trim(), 10);
+      }
+      if (parsed && !isNaN(parsed) && parsed > 0) {
+        used.add(parsed);
+        if (parsed < minVal) minVal = parsed;
+      }
+    });
+
+    if (used.size === 0) return { nextNum: 1, formatted: formatSequenceNumber(1) };
+
+    const startNum = minVal > 10 ? minVal : 1;
+    let candidate = startNum;
+    while (used.has(candidate)) candidate++;
+
+    return { nextNum: candidate, formatted: formatSequenceNumber(candidate) };
+  }
+
+  createRecord(registerId: string, values: Record<string, any>): RecordItem {
+    const user = this.getCurrentUser();
+    const userName = user ? user.name : 'Sistem Operator';
+    const now = new Date().toISOString();
+
+    const activeRegRecords = this.state.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
+
+    const existingNoUruts = new Set<string>();
+    const existingSeqNums = new Set<number>();
+
+    activeRegRecords.forEach((rec) => {
+      const seq = rec.values?._sequence_number;
+      const noUrutStr = rec.values?.no_urut ? String(rec.values.no_urut).trim() : '';
+      if (typeof seq === 'number' && !isNaN(seq)) existingSeqNums.add(seq);
+      if (noUrutStr) {
+        existingNoUruts.add(noUrutStr);
+        const parsed = parseInt(noUrutStr, 10);
+        if (!isNaN(parsed)) existingSeqNums.add(parsed);
+      }
+    });
+
+    const { nextNum } = this.getRegisterNextSequenceNumber(registerId);
+    let assignedSeqNum = values._sequence_number ? Number(values._sequence_number) : nextNum;
+    let assignedNoUrut =
+      values.no_urut && String(values.no_urut).trim() !== ''
+        ? formatSequenceNumber(values.no_urut)
+        : formatSequenceNumber(assignedSeqNum);
+
+    if (existingSeqNums.has(assignedSeqNum) || existingNoUruts.has(assignedNoUrut)) {
+      let candidate = assignedSeqNum + 1;
+      while (
+        existingSeqNums.has(candidate) ||
+        existingNoUruts.has(formatSequenceNumber(candidate))
+      ) {
+        candidate++;
+      }
+      assignedSeqNum = candidate;
+      assignedNoUrut = formatSequenceNumber(assignedSeqNum);
+    }
+
+    const refRegisterCode = values._refRegisterCode || '';
+    const refRecordId = values._refRecordId || '';
+    const refKeyValue = values._refKeyValue || '';
+
+    const newRecord: RecordItem = {
+      id: `rec_${registerId.toLowerCase()}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      registerId,
+      values: {
+        ...values,
+        _sequence_number: assignedSeqNum,
+        no_urut: assignedNoUrut,
+        _refRegisterCode: refRegisterCode,
+        _refRecordId: refRecordId,
+        _refKeyValue: refKeyValue,
+      },
+      createdBy: userName,
+      createdAt: now,
+      updatedBy: userName,
+      updatedAt: now,
+      refRegisterCode: refRegisterCode || undefined,
+      refRecordId: refRecordId || undefined,
+      refKeyValue: refKeyValue || undefined,
+      _synced: true,
+    };
+
+    this.state.records = [newRecord, ...this.state.records];
+    void db.upsertRecordToSupabase(newRecord).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan data ke database.');
+    });
+
+    const reg = this.getRegisterByCode(registerId);
+    this.addAuditLog(
+      'CREATE',
+      reg?.code || registerId,
+      newRecord.id,
+      `Membuat data baru (No. Urut: ${assignedNoUrut}) pada ${reg?.name || registerId}`
+    );
+    notifyListeners();
+    return newRecord;
+  }
+
+  updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
+    const idx = this.state.records.findIndex((r) => r.id === recordId);
+    if (idx === -1) return undefined;
+
+    const user = this.getCurrentUser();
+    const userName = user ? user.name : 'Sistem Operator';
+    const now = new Date().toISOString();
+    const oldRec = this.state.records[idx];
+    if (oldRec.deletedAt) return undefined;
+
+    // Nomor urut tidak berubah saat edit.
+    const lockedNoUrut =
+      oldRec.values.no_urut || formatSequenceNumber(oldRec.values._sequence_number || 1);
+    const lockedSeqNum =
+      oldRec.values._sequence_number || parseInt(String(lockedNoUrut), 10) || 1;
+
+    const refRegisterCode =
+      values._refRegisterCode ?? oldRec.refRegisterCode ?? oldRec.values._refRegisterCode ?? '';
+    const refRecordId =
+      values._refRecordId ?? oldRec.refRecordId ?? oldRec.values._refRecordId ?? '';
+    const refKeyValue =
+      values._refKeyValue ?? oldRec.refKeyValue ?? oldRec.values._refKeyValue ?? '';
+
+    const updatedRecord: RecordItem = {
+      ...oldRec,
+      values: {
+        ...oldRec.values,
+        ...values,
+        no_urut: lockedNoUrut,
+        _sequence_number: lockedSeqNum,
+        _refRegisterCode: refRegisterCode,
+        _refRecordId: refRecordId,
+        _refKeyValue: refKeyValue,
+      },
+      updatedBy: userName,
+      updatedAt: now,
+      refRegisterCode: refRegisterCode || undefined,
+      refRecordId: refRecordId || undefined,
+      refKeyValue: refKeyValue || undefined,
+      _synced: true,
+    };
+
+    this.state.records = this.state.records.map((r, i) => (i === idx ? updatedRecord : r));
+    void db.upsertRecordToSupabase(updatedRecord).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menyimpan perubahan ke database.');
+    });
+
+    const reg = this.getRegisterByCode(oldRec.registerId);
+    this.addAuditLog(
+      'UPDATE',
+      reg?.code || oldRec.registerId,
+      recordId,
+      `Mengubah data (No. Urut: ${lockedNoUrut}) pada ${reg?.name || oldRec.registerId}`
+    );
+    notifyListeners();
+    return updatedRecord;
+  }
+
+  deleteRecord(recordId: string): boolean {
+    const idx = this.state.records.findIndex((r) => String(r.id) === String(recordId));
+    if (idx === -1) return false;
+    const targetRec = this.state.records[idx];
+
+    const user = this.getCurrentUser();
+    if (!user || String(user.role).toUpperCase() !== 'ADMIN') return false;
+
+    // Hapus = tandai deleted_at di database (bukan hapus fisik), supaya semua
+    // perangkat melihat perubahan yang sama saat menarik data berikutnya.
+    const now = new Date().toISOString();
+    const marked: RecordItem = {
+      ...targetRec,
+      deletedAt: now,
+      updatedAt: now,
+      updatedBy: user.name,
+      _synced: true,
+    };
+
+    this.state.records = this.state.records.filter(
+      (r) => String(r.id) !== String(recordId)
+    );
+
+    void db.upsertRecordToSupabase(marked).then((ok) => {
+      if (!ok) this.failAndReload('Gagal menghapus data di database.');
+    });
+
+    const reg = this.getRegisterByCode(targetRec.registerId);
+    this.addAuditLog(
+      'DELETE',
+      reg?.code || targetRec.registerId,
+      recordId,
+      `Admin ${user.name} menghapus data (No. Urut: ${targetRec.values?.no_urut || '-'}) pada ${reg?.name || targetRec.registerId}`
+    );
+    notifyListeners();
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
+  // Rekap
+  // -------------------------------------------------------------------------
+  getRekapConfigs(): RekapColumnConfig[] {
+    return this.state.rekap
+      .filter((c) => c.isActive)
+      .sort((a, b) => a.displayOrder - b.displayOrder);
+  }
+
+  getAllRekapConfigs(): RekapColumnConfig[] {
+    return [...this.state.rekap].sort((a, b) => a.displayOrder - b.displayOrder);
+  }
+
+  saveRekapConfigs(configs: RekapColumnConfig[]): void {
+    const nextIds = new Set(configs.map((c) => c.id));
+    const removed = this.state.rekap.filter((c) => !nextIds.has(c.id));
+
+    this.state.rekap = configs;
+
+    void (async () => {
+      const okUpsert = await db.upsertRekapConfigsToSupabase(configs);
+      const deleteResults = await Promise.all(
+        removed.map((c) => db.deleteRekapConfigFromSupabase(c.id))
+      );
+      if (!okUpsert || deleteResults.some((ok) => !ok)) {
+        this.failAndReload('Gagal menyimpan konfigurasi rekap ke database.');
+      }
+    })();
+
+    this.addAuditLog(
+      'REKAP_CONFIG',
+      'REKAP',
+      undefined,
+      'Memperbarui konfigurasi kolom rekap dinamis'
+    );
+    notifyListeners();
+  }
+
+  resetRekapConfigsToDefault(): RekapColumnConfig[] {
+    this.saveRekapConfigs(INITIAL_REKAP_CONFIGS);
+    this.addAuditLog(
+      'REKAP_CONFIG',
+      'REKAP',
+      undefined,
+      'Mengembalikan konfigurasi rekapitulasi ke default official'
+    );
+    return INITIAL_REKAP_CONFIGS;
+  }
+
+  getDynamicRekapMatrix(): {
+    columns: RekapColumnConfig[];
+    rows: Array<Record<string, string>>;
+    maxRows: number;
+  } {
+    const columns = this.getRekapConfigs();
+    if (columns.length === 0) return { columns: [], rows: [], maxRows: 0 };
+
+    const allRecords = this.getAllRecords();
+    const recordMap = new Map<string, RecordItem>();
+    allRecords.forEach((r) => recordMap.set(String(r.id), r));
+
+    const registerRecordsMap: Record<string, RecordItem[]> = {};
+    const allRegisters = this.getRegisters();
+    allRegisters.forEach((reg) => {
+      const recs = this.getRecords(reg.id);
+      registerRecordsMap[reg.id] = recs;
+      registerRecordsMap[reg.code] = recs;
+    });
+
+    const adj = new Map<string, Set<string>>();
+    allRecords.forEach((r) => adj.set(String(r.id), new Set()));
+
+    allRecords.forEach((rec) => {
+      const recId = String(rec.id);
+      const refRecId =
+        rec.refRecordId || rec.values?._refRecordId
+          ? String(rec.refRecordId || rec.values?._refRecordId).trim()
+          : '';
+      if (refRecId && recordMap.has(refRecId) && refRecId !== recId) {
+        adj.get(recId)?.add(refRecId);
+        adj.get(refRecId)?.add(recId);
+      }
+    });
+
+    allRecords.forEach((rec) => {
+      const recId = String(rec.id);
+      const refRegCode =
+        rec.refRegisterCode || rec.values?._refRegisterCode
+          ? String(rec.refRegisterCode || rec.values?._refRegisterCode).trim()
+          : '';
+      const refKeyVal =
+        rec.refKeyValue || rec.values?._refKeyValue
+          ? String(rec.refKeyValue || rec.values?._refKeyValue).toLowerCase().trim()
+          : '';
+
+      if (refRegCode && refKeyVal && refKeyVal !== '-') {
+        (registerRecordsMap[refRegCode] || []).forEach((tRec) => {
+          const tId = String(tRec.id);
+          if (tId === recId) return;
+
+          const summary = this.getRecordKeySummary(tRec);
+          const tKeyVal = summary.keyVal.toLowerCase().trim();
+          const tNoUrut = String(tRec.values?.no_urut || '').toLowerCase().trim();
+          const tSeqNum = String(tRec.values?._sequence_number || '').trim();
+          const mainKeyField = this.getRegisterMainKeyField(tRec.registerId);
+          const tMainVal = String(tRec.values?.[mainKeyField] || '').toLowerCase().trim();
+
+          if (
+            tKeyVal === refKeyVal ||
+            tNoUrut === refKeyVal ||
+            tSeqNum === refKeyVal ||
+            (tMainVal && tMainVal === refKeyVal)
+          ) {
+            adj.get(recId)?.add(tId);
+            adj.get(tId)?.add(recId);
+          }
+        });
+      }
+    });
+
+    const lpGroups = new Map<string, string[]>();
+    allRecords.forEach((rec) => {
+      const lp = rec.values?.no_lp;
+      if (typeof lp === 'string') {
+        const normLp = lp.trim().toLowerCase();
+        if (normLp.length > 1 && normLp !== '-' && normLp !== '0' && normLp !== '00') {
+          if (!lpGroups.has(normLp)) lpGroups.set(normLp, []);
+          lpGroups.get(normLp)!.push(String(rec.id));
+        }
+      }
+    });
+
+    lpGroups.forEach((recIds) => {
+      if (recIds.length > 1) {
+        for (let i = 0; i < recIds.length; i++) {
+          for (let j = i + 1; j < recIds.length; j++) {
+            adj.get(recIds[i])?.add(recIds[j]);
+            adj.get(recIds[j])?.add(recIds[i]);
+          }
+        }
+      }
+    });
+
+    const visited = new Set<string>();
+    const components: RecordItem[][] = [];
+
+    allRecords.forEach((rec) => {
+      const recId = String(rec.id);
+      if (visited.has(recId)) return;
+
+      const comp: RecordItem[] = [];
+      const queue: string[] = [recId];
+      visited.add(recId);
+
+      while (queue.length > 0) {
+        const currId = queue.shift()!;
+        const currRec = recordMap.get(currId);
+        if (currRec) comp.push(currRec);
+
+        adj.get(currId)?.forEach((nbrId) => {
+          if (!visited.has(nbrId)) {
+            visited.add(nbrId);
+            queue.push(nbrId);
+          }
+        });
+      }
+
+      components.push(comp);
+    });
+
+    const regOrderMap: Record<string, number> = {};
+    allRegisters.forEach((reg) => {
+      regOrderMap[reg.id] = reg.displayOrder;
+      regOrderMap[reg.code] = reg.displayOrder;
+    });
+
+    const rank = (comp: RecordItem[]) => {
+      let order = 999;
+      let seq = 999999;
+      let date = '9999-99-99';
+      comp.forEach((r) => {
+        const rOrder = regOrderMap[r.registerId] || 99;
+        const rSeq =
+          r.values?._sequence_number ?? parseInt(String(r.values?.no_urut || '0'), 10) ?? 999999;
+        if (rOrder < order) {
+          order = rOrder;
+          seq = rSeq;
+          date = r.createdAt || '';
+        } else if (rOrder === order && rSeq < seq) {
+          seq = rSeq;
+          date = r.createdAt || '';
+        }
+      });
+      return { order, seq, date };
+    };
+
+    components.sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra.order !== rb.order) return ra.order - rb.order;
+      if (ra.seq !== rb.seq) return ra.seq - rb.seq;
+      return ra.date.localeCompare(rb.date);
+    });
+
+    const rows: Array<Record<string, string>> = [];
+    components.forEach((comp, idx) => {
+      const rowObj: Record<string, string> = { _rowIndex: String(idx + 1) };
+      let hasData = false;
+
+      columns.forEach((col) => {
+        const matchingRecs = comp.filter((r) => r.registerId === col.sourceRegisterId);
+        if (matchingRecs.length > 0) {
+          const vals = matchingRecs
+            .map((r) => String(r.values?.[col.sourceFieldKey] ?? '').trim())
+            .filter((v) => v !== '');
+          if (vals.length > 0) {
+            rowObj[col.id] = Array.from(new Set(vals)).join(', ');
+            hasData = true;
+          } else {
+            rowObj[col.id] = '-';
+          }
+        } else {
+          rowObj[col.id] = '-';
+        }
+      });
+
+      if (hasData) rows.push(rowObj);
+    });
+
+    return { columns, rows, maxRows: rows.length };
+  }
+
+  // -------------------------------------------------------------------------
+  // Search & audit
+  // -------------------------------------------------------------------------
+  searchGlobal(query: string): SearchResult[] {
+    if (!query || query.trim().length === 0) return [];
+
+    const q = query.toLowerCase().trim();
+    const registers = this.getRegisters();
+    const allFields = this.getAllFields();
+    const results: SearchResult[] = [];
+
+    this.getAllRecords().forEach((rec) => {
+      const reg = registers.find((r) => r.id === rec.registerId || r.code === rec.registerId);
+      if (!reg || !reg.isActive) return;
+
+      allFields
+        .filter((f) => f.registerId === rec.registerId && f.isActive)
+        .forEach((field) => {
+          const val = rec.values[field.fieldKey];
+          if (val === undefined || val === null) return;
+          const valStr = String(val);
+          if (valStr.toLowerCase().includes(q)) {
+            results.push({
+              registerCode: reg.code,
+              registerName: reg.name,
+              recordId: rec.id,
+              fieldKey: field.fieldKey,
+              fieldLabel: field.fieldLabel,
+              value: valStr,
+              recordValues: rec.values,
+            });
+          }
+        });
+    });
+
+    return results;
+  }
+
+  getAuditLogs(): AuditLog[] {
+    return [...this.state.audit].sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
+  }
+
+  addAuditLog(
+    action: AuditLog['action'],
+    registerCode: string,
+    recordId: string | undefined,
+    details: string
+  ): void {
+    const user = this.getCurrentUser();
+    const newLog: AuditLog = {
+      id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      userId: user ? user.id : 'usr_system',
+      userName: user ? user.name : 'Sistem Portal',
+      userRole: user ? user.role : 'USER',
+      action,
+      registerCode,
+      recordId,
+      details,
+      timestamp: new Date().toISOString(),
+    };
+
+    this.state.audit = [newLog, ...this.state.audit].slice(0, 500);
+    void db.upsertAuditLogToSupabase(newLog);
+  }
+
+  // -------------------------------------------------------------------------
+  // Sinkronisasi
+  // -------------------------------------------------------------------------
+  getDatabaseHealth(): db.DatabaseHealth | null {
+    return this.health;
+  }
+
+  getSyncState(): SyncState {
+    return {
+      ...this.sync,
+      configured: db.isSupabaseConfigured(),
+      pending: 0,
+      online: typeof navigator === 'undefined' ? this.sync.online : navigator.onLine && this.sync.online,
+    };
+  }
+
+  private setSyncError(message: string | null): void {
+    this.sync.lastError = message;
+    notifyListeners();
+  }
+
+  private failAndReload(message: string): void {
+    this.sync.lastError = message;
+    notifyListeners();
+    void this.hydrate();
+  }
+
+  /** Muat ulang seluruh state dari Supabase (satu-satunya sumber data). */
+  private async hydrate(): Promise<void> {
+    const health = await db.checkDatabaseHealth();
+    this.health = health;
+    this.sync.configured = health.configured;
+    this.sync.online = health.reachable;
+    this.sync.authReady = health.authReady;
+
+    if (!health.configured) {
+      this.sync.lastError = 'Kredensial database belum diatur.';
+      notifyListeners();
+      return;
+    }
+    if (!health.reachable) {
+      this.sync.lastError = health.error || 'Database tidak dapat dihubungi.';
+      notifyListeners();
+      return;
+    }
+
+    const coreMissing = (['users', 'registers', 'fields', 'records'] as const).filter(
+      (t) => !health.tables[t]
+    );
+    if (coreMissing.length > 0) {
+      this.sync.tablesReady = false;
+      this.sync.lastError = `Tabel belum dibuat: ${coreMissing.join(', ')}. Jalankan SQL di menu Database & SQL.`;
+      notifyListeners();
+      return;
+    }
+
+    const registers = await db.fetchRegistersFromSupabase();
+    if (registers === null) {
+      this.sync.lastError = 'Gagal membaca tabel registers.';
+      notifyListeners();
+      return;
+    }
+
+    // Katalog tidak lagi di-seed dari browser: database adalah sumber tunggal.
+    if (registers.length === 0) {
+      this.sync.tablesReady = false;
+      this.sync.lastError =
+        'Database belum berisi katalog register. Jalankan SQL instalasi di menu Database & SQL.';
+      notifyListeners();
+      return;
+    }
+
+    const [fields, users, rekap, records, logs] = await Promise.all([
+      db.fetchFieldsFromSupabase(),
+      db.fetchUsersFromSupabase(),
+      health.tables.rekap_configs ? db.fetchRekapConfigsFromSupabase() : Promise.resolve(null),
+      db.fetchRecordsFromSupabase(),
+      db.fetchAuditLogsFromSupabase(500),
+    ]);
+
+    this.state = {
+      registers,
+      fields: fields ?? [],
+      users: users ?? [],
+      rekap: rekap ?? INITIAL_REKAP_CONFIGS,
+      records: (records ?? []).filter((r) => !r.deletedAt),
+      audit: logs ?? [],
+    };
+
+    const latest = this.state.records.reduce(
+      (acc, r) => (r.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
+      ''
+    );
+    this.cursor = latest || new Date().toISOString();
+
+    this.sync.tablesReady = true;
+    this.sync.lastError = null;
+    this.sync.lastSyncAt = new Date().toISOString();
+    this.lastFullRefreshAt = Date.now();
+    this.initialized = true;
+    notifyListeners();
+  }
+
+  /** Polling inkremental: hanya baris yang berubah sejak kunjungan terakhir. */
+  async pollSupabaseData(): Promise<void> {
+    if (!db.isSupabaseConfigured() || !this.sync.tablesReady) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      this.sync.online = false;
+      notifyListeners();
+      return;
+    }
+
+    this.pollTick += 1;
+    try {
+      if (Date.now() - this.lastFullRefreshAt > FULL_REFRESH_MS) {
+        await this.hydrate();
+        return;
+      }
+
+      const since = this.cursor || new Date(Date.now() - 60_000).toISOString();
+      const changed = await db.fetchRecordsSinceSupabase(since);
+
+      if (changed && changed.length > 0) {
+        const map = new Map(this.state.records.map((r) => [r.id, r]));
+        let touched = false;
+        let newest = this.cursor || '';
+
+        changed.forEach((remote) => {
+          if (remote.deletedAt) {
+            if (map.delete(remote.id)) touched = true;
+          } else {
+            map.set(remote.id, remote);
+            touched = true;
+          }
+          if (remote.updatedAt > newest) newest = remote.updatedAt;
+        });
+
+        if (touched) {
+          this.state.records = Array.from(map.values());
+          this.sync.lastSyncAt = new Date().toISOString();
+          this.sync.online = true;
+        }
+        if (newest) this.cursor = newest;
+      }
+
+      if (this.pollTick % 6 === 0) {
+        const logs = await db.fetchAuditLogsFromSupabase(500);
+        if (logs) this.state.audit = logs;
+      }
+
+      this.sync.lastError = null;
+    } catch (e) {
+      console.warn('Poll database gagal:', e);
+      this.sync.online = false;
+    }
+    notifyListeners();
+  }
+
+  /** Muat ulang penuh (realtime, fokus jendela, tombol Sinkron). */
+  async refreshAll(): Promise<void> {
+    if (!db.isSupabaseConfigured()) return;
+    await this.hydrate();
+  }
+
+  private scheduleRefresh(): void {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.hydrate();
+    }, 800);
+  }
+
+  private setupAutoSyncListeners(): void {
+    if (typeof window === 'undefined') return;
+
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => void this.pollSupabaseData(), POLL_INTERVAL_MS);
+    }
+
+    const refresh = () => this.scheduleRefresh();
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', () => {
+      this.sync.online = true;
+      refresh();
+    });
+    window.addEventListener('offline', () => {
+      this.sync.online = false;
+      notifyListeners();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') refresh();
+    });
+  }
+
+  async initSupabaseSync(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      if (!db.isSupabaseConfigured()) {
+        this.sync.configured = false;
+        this.sync.lastError = 'Kredensial database belum diatur.';
+        notifyListeners();
+        return;
+      }
+
+      this.setupAutoSyncListeners();
+
+      // Migrasikan data browser lama (jika ada) sebelum hydrate. Supabase tetap
+      // menjadi sumber data; blok ini hanya mencegah kehilangan data pengguna
+      // dari versi aplikasi yang masih memakai localStorage.
+      await this.migrateLegacyDataIfPossible();
+
+      await this.hydrate();
+
+      if (!this.realtimeOff) {
+        try {
+          this.realtimeOff = db.subscribeSupabaseRealtime(() => this.scheduleRefresh());
+        } catch (e) {
+          console.warn('Realtime tidak tersedia, memakai polling:', e);
+        }
+      }
+    })();
+
+    return this.initPromise;
+  }
+
+  isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  // -------------------------------------------------------------------------
+  // Backup / restore
+  // -------------------------------------------------------------------------
+  /** Semua data sudah ada di database; tombol ini memuat ulang dari pusat data. */
+  async pushAllToSupabase(): Promise<{ success: boolean; message: string }> {
+    if (!db.isSupabaseConfigured()) {
+      return { success: false, message: 'Database belum terhubung.' };
+    }
+    await this.refreshAll();
+    return {
+      success: true,
+      message: `Data dimuat ulang dari database: ${this.state.registers.length} register, ${this.state.fields.length} kolom, ${this.getAllRecords().length} data.`,
+    };
+  }
+
+  /** Pulihkan backup JSON langsung ke database. */
+  async restoreBackup(payload: {
+    registers?: Register[];
+    fields?: RegisterField[];
+    records?: RecordItem[];
+    rekapConfigs?: RekapColumnConfig[];
+  }): Promise<{ success: boolean; message: string }> {
+    if (!db.isSupabaseConfigured()) {
+      return { success: false, message: 'Database belum terhubung.' };
+    }
+
+    const registers = Array.isArray(payload.registers) ? payload.registers : [];
+    const fields = Array.isArray(payload.fields) ? payload.fields : [];
+    const records = Array.isArray(payload.records) ? payload.records : [];
+    const rekap = Array.isArray(payload.rekapConfigs) ? payload.rekapConfigs : [];
+
+    const results: boolean[] = [];
+    if (registers.length) results.push(await db.upsertRegistersToSupabase(registers));
+    if (fields.length) results.push(await db.upsertFieldsToSupabase(fields));
+    if (records.length) results.push(await db.upsertRecordsToSupabase(records));
+    if (rekap.length) results.push(await db.upsertRekapConfigsToSupabase(rekap));
+
+    await this.refreshAll();
+
+    const ok = results.every(Boolean);
+    return {
+      success: ok,
+      message: ok
+        ? `Restore selesai: ${registers.length} register, ${fields.length} kolom, ${records.length} data, ${rekap.length} kolom rekap.`
+        : 'Sebagian data gagal dipulihkan ke database.',
+    };
+  }
+
+  /** Tidak ada data lokal; cukup tarik ulang dari database. */
+  resetToDefaultData(): void {
+    this.state = emptyState();
+    this.initialized = false;
+    notifyListeners();
+    void this.hydrate();
+  }
+
+  // -------------------------------------------------------------------------
+  // Helper referensi antar register (dipakai UI)
+  // -------------------------------------------------------------------------
   getRegisterMainKeyField(registerCodeOrId: string): string {
     const reg = this.getRegisterByCode(registerCodeOrId);
     if (!reg) return 'no_lp';
@@ -854,683 +1579,7 @@ class DataStore {
 
     return { keyVal, label };
   }
-
-  getAllRecords(): RecordItem[] {
-    return [...this.records];
-  }
-
-  getRecords(registerId: string): RecordItem[] {
-    return this.records
-      .filter((r) => r.registerId === registerId && !r.deletedAt)
-      .sort((a, b) => {
-        const seqA =
-          a.values?._sequence_number ??
-          parseInt(String(a.values?.no_urut || '0'), 10) ??
-          0;
-        const seqB =
-          b.values?._sequence_number ??
-          parseInt(String(b.values?.no_urut || '0'), 10) ??
-          0;
-        if (seqA !== seqB) return seqA - seqB;
-        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-      });
-  }
-
-  getRecordById(recordId: string): RecordItem | undefined {
-    return this.records.find((r) => r.id === recordId && !r.deletedAt);
-  }
-
-  // Sequence counter management (gap filling, smallest available number first)
-  getRegisterNextSequenceNumber(registerId: string): {
-    nextNum: number;
-    formatted: string;
-  } {
-    const activeRegRecords = this.records.filter(
-      (r) => r.registerId === registerId && !r.deletedAt
-    );
-
-    const usedSeqNums = new Set<number>();
-    let minVal = Infinity;
-
-    activeRegRecords.forEach((rec) => {
-      const rawSeq = rec.values?._sequence_number;
-      let parsed = typeof rawSeq === 'number' && !isNaN(rawSeq) ? rawSeq : 0;
-
-      if (!parsed && rec.values?.no_urut) {
-        parsed = parseInt(String(rec.values.no_urut).trim(), 10);
-      }
-
-      if (parsed && !isNaN(parsed) && parsed > 0) {
-        usedSeqNums.add(parsed);
-        if (parsed < minVal) minVal = parsed;
-      }
-    });
-
-    if (usedSeqNums.size === 0) {
-      return { nextNum: 1, formatted: formatSequenceNumber(1) };
-    }
-
-    const startNum = minVal > 10 ? minVal : 1;
-    let candidate = startNum;
-
-    while (usedSeqNums.has(candidate)) {
-      candidate++;
-    }
-
-    return { nextNum: candidate, formatted: formatSequenceNumber(candidate) };
-  }
-
-  createRecord(registerId: string, values: Record<string, any>): RecordItem {
-    const user = this.getCurrentUser();
-    const userName = user ? user.name : 'Sistem Operator';
-    const now = new Date().toISOString();
-
-    const activeRegRecords = this.records.filter(
-      (r) => r.registerId === registerId && !r.deletedAt
-    );
-
-    const existingNoUruts = new Set<string>();
-    const existingSeqNums = new Set<number>();
-
-    activeRegRecords.forEach((rec) => {
-      const seq = rec.values?._sequence_number;
-      const noUrutStr = rec.values?.no_urut ? String(rec.values.no_urut).trim() : '';
-
-      if (typeof seq === 'number' && !isNaN(seq)) {
-        existingSeqNums.add(seq);
-      }
-      if (noUrutStr) {
-        existingNoUruts.add(noUrutStr);
-        const parsed = parseInt(noUrutStr, 10);
-        if (!isNaN(parsed)) existingSeqNums.add(parsed);
-      }
-    });
-
-    const nextSeqInfo = this.getRegisterNextSequenceNumber(registerId);
-    let assignedSeqNum = values._sequence_number
-      ? Number(values._sequence_number)
-      : nextSeqInfo.nextNum;
-    let assignedNoUrut =
-      values.no_urut && String(values.no_urut).trim() !== ''
-        ? formatSequenceNumber(values.no_urut)
-        : formatSequenceNumber(assignedSeqNum);
-
-    // Anti-duplicate rule: bump to the next free number if taken.
-    if (existingSeqNums.has(assignedSeqNum) || existingNoUruts.has(assignedNoUrut)) {
-      let candidate = assignedSeqNum + 1;
-      while (
-        existingSeqNums.has(candidate) ||
-        existingNoUruts.has(formatSequenceNumber(candidate))
-      ) {
-        candidate++;
-      }
-      assignedSeqNum = candidate;
-      assignedNoUrut = formatSequenceNumber(assignedSeqNum);
-    }
-
-    const refRegisterCode = values._refRegisterCode || '';
-    const refRecordId = values._refRecordId || '';
-    const refKeyValue = values._refKeyValue || '';
-
-    const finalValues = {
-      ...values,
-      _sequence_number: assignedSeqNum,
-      no_urut: assignedNoUrut,
-      _refRegisterCode: refRegisterCode,
-      _refRecordId: refRecordId,
-      _refKeyValue: refKeyValue,
-    };
-
-    const newRecord: RecordItem = {
-      id: `rec_${registerId.toLowerCase()}_${Date.now()}_${Math.random()
-        .toString(36)
-        .substring(2, 6)}`,
-      registerId,
-      values: finalValues,
-      createdBy: userName,
-      createdAt: now,
-      updatedBy: userName,
-      updatedAt: now,
-      refRegisterCode: refRegisterCode || undefined,
-      refRecordId: refRecordId || undefined,
-      refKeyValue: refKeyValue || undefined,
-      _synced: true,
-    };
-
-    this.records.unshift(newRecord);
-    notifyListeners();
-
-    this.persistWrite(syncRecordToSupabase(newRecord), 'data register');
-
-    const reg = this.getRegisterByCode(registerId);
-    this.addAuditLog(
-      'CREATE',
-      reg?.code || registerId,
-      newRecord.id,
-      `Membuat data baru (No. Urut: ${finalValues.no_urut}) pada ${
-        reg?.name || registerId
-      }`
-    );
-
-    return newRecord;
-  }
-
-  updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
-    const idx = this.records.findIndex((r) => r.id === recordId);
-    if (idx === -1) return undefined;
-
-    const user = this.getCurrentUser();
-    const userName = user ? user.name : 'Sistem Operator';
-    const now = new Date().toISOString();
-    const oldRec = this.records[idx];
-
-    // Nomor urut is locked: it must never change during an edit.
-    const lockedNoUrut =
-      oldRec.values.no_urut ||
-      formatSequenceNumber(oldRec.values._sequence_number || 1);
-    const lockedSeqNum =
-      oldRec.values._sequence_number || parseInt(String(lockedNoUrut), 10) || 1;
-
-    const refRegisterCode =
-      values._refRegisterCode ??
-      oldRec.refRegisterCode ??
-      oldRec.values._refRegisterCode ??
-      '';
-    const refRecordId =
-      values._refRecordId ?? oldRec.refRecordId ?? oldRec.values._refRecordId ?? '';
-    const refKeyValue =
-      values._refKeyValue ?? oldRec.refKeyValue ?? oldRec.values._refKeyValue ?? '';
-
-    const updatedRecord: RecordItem = {
-      ...oldRec,
-      values: {
-        ...oldRec.values,
-        ...values,
-        no_urut: lockedNoUrut,
-        _sequence_number: lockedSeqNum,
-        _refRegisterCode: refRegisterCode,
-        _refRecordId: refRecordId,
-        _refKeyValue: refKeyValue,
-      },
-      updatedBy: userName,
-      updatedAt: now,
-      refRegisterCode: refRegisterCode || undefined,
-      refRecordId: refRecordId || undefined,
-      refKeyValue: refKeyValue || undefined,
-      _synced: true,
-    };
-
-    this.records[idx] = updatedRecord;
-    notifyListeners();
-
-    this.persistWrite(syncRecordToSupabase(updatedRecord), 'perubahan data register');
-
-    const reg = this.getRegisterByCode(oldRec.registerId);
-    this.addAuditLog(
-      'UPDATE',
-      reg?.code || oldRec.registerId,
-      recordId,
-      `Mengubah data (No. Urut: ${lockedNoUrut}) pada ${
-        reg?.name || oldRec.registerId
-      }`
-    );
-
-    return updatedRecord;
-  }
-
-  deleteRecord(recordId: string): boolean {
-    const targetRec = this.records.find((r) => String(r.id) === String(recordId));
-    if (!targetRec) {
-      console.warn('Record ID not found for deletion:', recordId);
-      return false;
-    }
-
-    const user = this.getCurrentUser();
-    if (!user || String(user.role).toUpperCase() !== 'ADMIN') {
-      console.warn('Delete attempt rejected: User is not ADMIN');
-      return false;
-    }
-
-    this.records = this.records.filter((r) => String(r.id) !== String(recordId));
-    notifyListeners();
-
-    this.persistWrite(deleteRecordFromSupabase(recordId), 'penghapusan data register');
-
-    const reg =
-      this.getRegisterByCode(targetRec.registerId) ||
-      this.registers.find((r) => r.id === targetRec.registerId);
-    this.addAuditLog(
-      'DELETE',
-      reg?.code || targetRec.registerId,
-      recordId,
-      `Admin ${user.name} menghapus data (No. Urut: ${
-        targetRec.values?.no_urut || '-'
-      }) pada ${reg?.name || targetRec.registerId}`
-    );
-
-    return true;
-  }
-
-  // -------------------------------------------------------------------------
-  // Rekap configuration
-  // -------------------------------------------------------------------------
-
-  getRekapConfigs(): RekapColumnConfig[] {
-    return this.rekapConfigs
-      .filter((c) => c.isActive)
-      .sort((a, b) => a.displayOrder - b.displayOrder);
-  }
-
-  getAllRekapConfigs(): RekapColumnConfig[] {
-    return [...this.rekapConfigs];
-  }
-
-  saveRekapConfigs(configs: RekapColumnConfig[]): void {
-    const newIds = new Set(configs.map((c) => c.id));
-    const removed = this.rekapConfigs.filter((c) => !newIds.has(c.id));
-
-    this.rekapConfigs = configs;
-    notifyListeners();
-
-    this.persistWrite(syncRekapConfigsToSupabase(configs), 'konfigurasi rekap');
-    removed.forEach((c) => {
-      this.persistWrite(deleteRekapConfigFromSupabase(c.id), 'penghapusan kolom rekap');
-    });
-
-    this.addAuditLog(
-      'REKAP_CONFIG',
-      'REKAP',
-      undefined,
-      'Memperbarui konfigurasi kolom rekap dinamis'
-    );
-  }
-
-  resetRekapConfigsToDefault(): RekapColumnConfig[] {
-    this.saveRekapConfigs(INITIAL_REKAP_CONFIGS);
-    return INITIAL_REKAP_CONFIGS;
-  }
-
-  // -------------------------------------------------------------------------
-  // Rekap matrix (unchanged business rules, cache-backed)
-  // -------------------------------------------------------------------------
-
-  getDynamicRekapMatrix(): {
-    columns: RekapColumnConfig[];
-    rows: Array<Record<string, string>>;
-    maxRows: number;
-  } {
-    const columns = this.getRekapConfigs();
-    if (columns.length === 0) {
-      return { columns: [], rows: [], maxRows: 0 };
-    }
-
-    const allRecords = this.records.filter((r) => !r.deletedAt);
-
-    const recordMap = new Map<string, RecordItem>();
-    allRecords.forEach((r) => recordMap.set(String(r.id), r));
-
-    const registerRecordsMap: Record<string, RecordItem[]> = {};
-    const allRegisters = this.getRegisters();
-    allRegisters.forEach((reg) => {
-      const recs = this.getRecords(reg.id);
-      registerRecordsMap[reg.id] = recs;
-      registerRecordsMap[reg.code] = recs;
-    });
-
-    const adj = new Map<string, Set<string>>();
-    allRecords.forEach((r) => adj.set(String(r.id), new Set()));
-
-    // 1. Edges from explicit refRecordId
-    allRecords.forEach((rec) => {
-      const recId = String(rec.id);
-      const refRecId =
-        rec.refRecordId || rec.values?._refRecordId
-          ? String(rec.refRecordId || rec.values?._refRecordId).trim()
-          : '';
-      if (refRecId && recordMap.has(refRecId) && refRecId !== recId) {
-        adj.get(recId)?.add(refRecId);
-        adj.get(refRecId)?.add(recId);
-      }
-    });
-
-    // 2. Edges from refRegisterCode + refKeyValue
-    allRecords.forEach((rec) => {
-      const recId = String(rec.id);
-      const refRegCode =
-        rec.refRegisterCode || rec.values?._refRegisterCode
-          ? String(rec.refRegisterCode || rec.values?._refRegisterCode).trim()
-          : '';
-      const refKeyVal =
-        rec.refKeyValue || rec.values?._refKeyValue
-          ? String(rec.refKeyValue || rec.values?._refKeyValue).toLowerCase().trim()
-          : '';
-
-      if (refRegCode && refKeyVal && refKeyVal !== '-') {
-        const targetRecs = registerRecordsMap[refRegCode] || [];
-        targetRecs.forEach((tRec) => {
-          const tId = String(tRec.id);
-          if (tId === recId) return;
-
-          const summary = this.getRecordKeySummary(tRec);
-          const tKeyVal = summary.keyVal.toLowerCase().trim();
-          const tNoUrut = String(tRec.values?.no_urut || '')
-            .toLowerCase()
-            .trim();
-          const tSeqNum = String(tRec.values?._sequence_number || '').trim();
-
-          const mainKeyField = this.getRegisterMainKeyField(tRec.registerId);
-          const tMainVal = String(tRec.values?.[mainKeyField] || '')
-            .toLowerCase()
-            .trim();
-
-          if (
-            tKeyVal === refKeyVal ||
-            tNoUrut === refKeyVal ||
-            tSeqNum === refKeyVal ||
-            (tMainVal && tMainVal === refKeyVal)
-          ) {
-            adj.get(recId)?.add(tId);
-            adj.get(tId)?.add(recId);
-          }
-        });
-      }
-    });
-
-    // 3. Edges from shared non-empty no_lp
-    const lpGroups = new Map<string, string[]>();
-    allRecords.forEach((rec) => {
-      const lp = rec.values?.no_lp;
-      if (typeof lp === 'string') {
-        const normLp = lp.trim().toLowerCase();
-        if (normLp.length > 1 && normLp !== '-' && normLp !== '0' && normLp !== '00') {
-          if (!lpGroups.has(normLp)) lpGroups.set(normLp, []);
-          lpGroups.get(normLp)!.push(String(rec.id));
-        }
-      }
-    });
-
-    lpGroups.forEach((recIds) => {
-      if (recIds.length > 1) {
-        for (let i = 0; i < recIds.length; i++) {
-          for (let j = i + 1; j < recIds.length; j++) {
-            adj.get(recIds[i])?.add(recIds[j]);
-            adj.get(recIds[j])?.add(recIds[i]);
-          }
-        }
-      }
-    });
-
-    // 4. Connected components via BFS
-    const visited = new Set<string>();
-    const components: RecordItem[][] = [];
-
-    allRecords.forEach((rec) => {
-      const recId = String(rec.id);
-      if (visited.has(recId)) return;
-
-      const comp: RecordItem[] = [];
-      const queue: string[] = [recId];
-      visited.add(recId);
-
-      while (queue.length > 0) {
-        const currId = queue.shift()!;
-        const currRec = recordMap.get(currId);
-        if (currRec) comp.push(currRec);
-
-        const neighbors = adj.get(currId);
-        if (neighbors) {
-          neighbors.forEach((nbrId) => {
-            if (!visited.has(nbrId)) {
-              visited.add(nbrId);
-              queue.push(nbrId);
-            }
-          });
-        }
-      }
-
-      components.push(comp);
-    });
-
-    // 5. Order components by register order, then sequence, then date
-    const regOrderMap: Record<string, number> = {};
-    allRegisters.forEach((reg) => {
-      regOrderMap[reg.id] = reg.displayOrder;
-      regOrderMap[reg.code] = reg.displayOrder;
-    });
-
-    const minComponentKey = (comp: RecordItem[]) => {
-      let minRegOrder = 999;
-      let minSeq = 999999;
-      let minDate = '9999-99-99';
-
-      comp.forEach((r) => {
-        const rOrder = regOrderMap[r.registerId] || 99;
-        const seq =
-          r.values?._sequence_number ??
-          parseInt(String(r.values?.no_urut || '0'), 10) ??
-          999999;
-        const date = r.createdAt || '';
-
-        if (rOrder < minRegOrder) {
-          minRegOrder = rOrder;
-          minSeq = seq;
-          minDate = date;
-        } else if (rOrder === minRegOrder) {
-          if (seq < minSeq) {
-            minSeq = seq;
-            minDate = date;
-          }
-        }
-      });
-
-      return { minRegOrder, minSeq, minDate };
-    };
-
-    components.sort((compA, compB) => {
-      const a = minComponentKey(compA);
-      const b = minComponentKey(compB);
-      if (a.minRegOrder !== b.minRegOrder) return a.minRegOrder - b.minRegOrder;
-      if (a.minSeq !== b.minSeq) return a.minSeq - b.minSeq;
-      return a.minDate.localeCompare(b.minDate);
-    });
-
-    // 6. Output matrix rows
-    const rows: Array<Record<string, string>> = [];
-    components.forEach((comp, idx) => {
-      const rowObj: Record<string, string> = { _rowIndex: String(idx + 1) };
-      let hasData = false;
-
-      columns.forEach((col) => {
-        const matchingRecs = comp.filter(
-          (r) => r.registerId === col.sourceRegisterId
-        );
-
-        if (matchingRecs.length > 0) {
-          const vals = matchingRecs
-            .map((r) => String(r.values?.[col.sourceFieldKey] ?? '').trim())
-            .filter((v) => v !== '');
-
-          if (vals.length > 0) {
-            rowObj[col.id] = Array.from(new Set(vals)).join(', ');
-            hasData = true;
-          } else {
-            rowObj[col.id] = '-';
-          }
-        } else {
-          rowObj[col.id] = '-';
-        }
-      });
-
-      if (hasData) rows.push(rowObj);
-    });
-
-    return { columns, rows, maxRows: rows.length };
-  }
-
-  // -------------------------------------------------------------------------
-  // Global search
-  // -------------------------------------------------------------------------
-
-  searchGlobal(query: string): SearchResult[] {
-    if (!query || query.trim().length === 0) return [];
-
-    const q = query.toLowerCase().trim();
-    const results: SearchResult[] = [];
-
-    this.records.forEach((rec) => {
-      if (rec.deletedAt) return;
-      const reg = this.registers.find((r) => r.id === rec.registerId);
-      if (!reg || !reg.isActive) return;
-
-      const fields = this.fields.filter(
-        (f) => f.registerId === rec.registerId && f.isActive
-      );
-
-      fields.forEach((field) => {
-        const val = rec.values[field.fieldKey];
-        if (val !== undefined && val !== null) {
-          const valStr = String(val);
-          if (valStr.toLowerCase().includes(q)) {
-            results.push({
-              registerCode: reg.code,
-              registerName: reg.name,
-              recordId: rec.id,
-              fieldKey: field.fieldKey,
-              fieldLabel: field.fieldLabel,
-              value: valStr,
-              recordValues: rec.values,
-            });
-          }
-        }
-      });
-    });
-
-    return results;
-  }
-
-  // -------------------------------------------------------------------------
-  // Audit logs
-  // -------------------------------------------------------------------------
-
-  getAuditLogs(): AuditLog[] {
-    return [...this.auditLogs].sort(
-      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-    );
-  }
-
-  addAuditLog(
-    action: AuditLog['action'],
-    registerCode: string,
-    recordId: string | undefined,
-    details: string
-  ): void {
-    const user = this.getCurrentUser();
-    const newLog: AuditLog = {
-      id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-      userId: user ? user.id : 'usr_system',
-      userName: user ? user.name : 'Sistem Portal',
-      userRole: user ? user.role : 'USER',
-      action,
-      registerCode,
-      recordId,
-      details,
-      timestamp: new Date().toISOString(),
-    };
-
-    this.auditLogs.unshift(newLog);
-    if (this.auditLogs.length > 500) this.auditLogs.length = 500;
-    notifyListeners();
-
-    this.persistWrite(syncAuditLogToSupabase(newLog), 'audit log');
-  }
-
-  // -------------------------------------------------------------------------
-  // Maintenance / data transfer
-  // -------------------------------------------------------------------------
-
-  /** Re-fetch authoritative data from Supabase (no local database to reset). */
-  resetToDefaultData(): void {
-    void this.refresh();
-  }
-
-  /**
-   * Kept for UI compatibility. Under the Supabase-first design the current
-   * state already lives in Supabase, so this pushes any in-memory state back
-   * up and reports success.
-   */
-  async saveCurrentDataAsInitialPreset(): Promise<{ success: boolean; message: string }> {
-    if (!isSupabaseConfigured()) {
-      return {
-        success: false,
-        message: 'Supabase belum dikonfigurasi. Tidak ada database tujuan.',
-      };
-    }
-
-    try {
-      // Registers first: fields has a foreign key to registers.
-      const usersOk =
-        this.users.length === 0 ? true : await syncUsersToSupabase(this.users);
-      const registersOk =
-        this.registers.length === 0
-          ? true
-          : await syncRegistersToSupabase(this.registers);
-      const restOk = await Promise.all([
-        this.fields.length === 0 ? true : syncFieldsToSupabase(this.fields),
-        this.rekapConfigs.length === 0
-          ? true
-          : syncRekapConfigsToSupabase(this.rekapConfigs),
-        this.records.length === 0 ? true : syncRecordsToSupabase(this.records),
-      ]);
-
-      if (!usersOk || !registersOk || restOk.some((result) => !result)) {
-        return { success: false, message: 'Sebagian data gagal disimpan ke Supabase.' };
-      }
-
-      return {
-        success: true,
-        message: 'Seluruh data sudah tersimpan permanen di Supabase.',
-      };
-    } catch (err: any) {
-      console.error('Error saving data to Supabase:', err);
-      return {
-        success: false,
-        message: err?.message || 'Gagal menyimpan data ke Supabase.',
-      };
-    }
-  }
-
-  /**
-   * Restore a full JSON backup by upserting it into Supabase and refreshing the
-   * cache. Used by Import/Export -> Restore Full Backup.
-   */
-  async importFullBackup(data: {
-    users?: User[];
-    registers?: Register[];
-    fields?: RegisterField[];
-    records?: RecordItem[];
-    rekapConfigs?: RekapColumnConfig[];
-  }): Promise<boolean> {
-    if (!isSupabaseConfigured()) return false;
-
-    try {
-      if (data.users) await syncUsersToSupabase(data.users);
-      if (data.registers) await syncRegistersToSupabase(data.registers);
-      if (data.fields) await syncFieldsToSupabase(data.fields);
-      if (data.records) await syncRecordsToSupabase(data.records);
-      if (data.rekapConfigs) await syncRekapConfigsToSupabase(data.rekapConfigs);
-
-      const remote = await this.fetchRemoteData();
-      this.applyRemoteData(remote);
-      notifyListeners();
-      return true;
-    } catch (err) {
-      console.error('Failed to import backup into Supabase:', err);
-      return false;
-    }
-  }
 }
 
 export const store = new DataStore();
-
-// Kick off the initial load from Supabase as soon as the module is imported.
-void store.initialize();
+store.initSupabaseSync();

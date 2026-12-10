@@ -10,7 +10,7 @@ interface GlobalSearchViewProps {
 export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   onSelectRegisterRecord,
 }) => {
-  const [query, setQuery] = useState('Budi');
+  const [query, setQuery] = useState('');
   const results = store.searchGlobal(query);
 
   // Group search results by register code

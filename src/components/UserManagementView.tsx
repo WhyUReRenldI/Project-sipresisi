@@ -10,7 +10,6 @@ export const UserManagementView: React.FC = () => {
 
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [isCreating, setIsCreating] = useState(false);
-  const [showPasswords, setShowPasswords] = useState<Record<string, boolean>>({});
 
   // Edit form states
   const [formData, setFormData] = useState<{
@@ -29,21 +28,14 @@ export const UserManagementView: React.FC = () => {
     nrp: '',
   });
 
-  const handleSwitchUser = (userId: string) => {
-    const user = users.find((u) => u.id === userId);
-    if (user) {
-      store.setCurrentUser(user);
-      alert(`Berhasil berganti akun sebagai: ${user.name} (${user.role})`);
-    }
-  };
-
   const startEditUser = (user: User) => {
     setEditingUser(user);
     setIsCreating(false);
     setFormData({
       name: user.name,
       email: user.email,
-      password: user.password || 'user123',
+      // Password tidak pernah dibaca dari server: kosong = tidak diubah.
+      password: '',
       role: user.role,
       department: user.department || 'Petugas Operator Reskrim',
       nrp: user.nrp || '8501023',
@@ -56,7 +48,7 @@ export const UserManagementView: React.FC = () => {
     setFormData({
       name: `user${users.length}`,
       email: `user${users.length}`,
-      password: 'user123',
+      password: '',
       role: 'USER',
       department: 'Petugas Subdit Reskrim',
       nrp: `850${Math.floor(1000 + Math.random() * 9000)}`,
@@ -68,27 +60,40 @@ export const UserManagementView: React.FC = () => {
 
   const handleSaveUser = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!formData.password.trim()) {
+      if (isCreating) {
+        alert('Password wajib diisi untuk akun baru (minimal 3 karakter).');
+        return;
+      }
+      if (formData.password.length > 0 && formData.password.trim().length < 3) {
+        alert('Password minimal 3 karakter.');
+        return;
+      }
+    }
+
     if (editingUser) {
       store.updateUser(editingUser.id, {
         name: formData.name,
         email: formData.email,
-        password: formData.password,
+        ...(formData.password.trim() ? { password: formData.password.trim() } : {}),
         role: formData.role,
         department: formData.department,
         nrp: formData.nrp,
       });
-      setFeedbackMsg(`Berhasil memperbarui data & password untuk user "${formData.name}"!`);
+      setFeedbackMsg(
+        `Berhasil memperbarui data${formData.password.trim() ? ' & password' : ''} untuk user "${formData.name}".`
+      );
       setTimeout(() => setFeedbackMsg(null), 3000);
     } else if (isCreating) {
       store.addUser({
         name: formData.name,
         email: formData.email,
-        password: formData.password,
+        password: formData.password.trim(),
         role: formData.role,
         department: formData.department,
         nrp: formData.nrp,
       });
-      setFeedbackMsg(`Berhasil membuat akun user baru "${formData.name}"!`);
+      setFeedbackMsg(`Berhasil membuat akun user baru "${formData.name}".`);
       setTimeout(() => setFeedbackMsg(null), 3000);
     }
     setEditingUser(null);
@@ -105,10 +110,6 @@ export const UserManagementView: React.FC = () => {
     setFeedbackMsg(`Akun "${deleteTarget.name}" telah dihapus.`);
     setDeleteTarget(null);
     setTimeout(() => setFeedbackMsg(null), 3000);
-  };
-
-  const togglePasswordVisibility = (userId: string) => {
-    setShowPasswords((prev) => ({ ...prev, [userId]: !prev[userId] }));
   };
 
   return (
@@ -159,7 +160,6 @@ export const UserManagementView: React.FC = () => {
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {users.map((u) => {
           const isActive = currentUser.id === u.id;
-          const showPass = showPasswords[u.id];
 
           return (
             <div
@@ -206,25 +206,10 @@ export const UserManagementView: React.FC = () => {
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500">Password:</span>
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-bold text-gray-900 bg-white px-2 py-0.5 rounded border border-gray-200">
-                        {isAdmin && showPass ? u.password || 'user123' : '••••••••'}
-                      </span>
-                      {isAdmin ? (
-                        <button
-                          type="button"
-                          onClick={() => togglePasswordVisibility(u.id)}
-                          className="text-gray-400 hover:text-gray-700 p-0.5"
-                          title="Tampilkan Password (Admin Only)"
-                        >
-                          {showPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                        </button>
-                      ) : (
-                        <span className="text-[10px] text-amber-700 bg-amber-50 px-1 py-0.5 rounded border border-amber-200 font-mono" title="Di-enkripsi untuk Operator Biasa">
-                          🔒 Encrypted
-                        </span>
-                      )}
-                    </div>
+                    <span className="text-[10px] text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 font-mono flex items-center gap-1">
+                      <Lock className="h-3 w-3" />
+                      Terenkripsi di server
+                    </span>
                   </div>
                   <div className="flex justify-between items-center">
                     <span className="text-gray-500">NRP:</span>
@@ -335,13 +320,17 @@ export const UserManagementView: React.FC = () => {
                     Kata Sandi / Password
                   </label>
                   <input
-                    type="text"
-                    required
+                    type="password"
+                    autoComplete="new-password"
+                    required={isCreating}
                     value={formData.password}
                     onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                    placeholder="contoh: user123"
-                    className="w-full bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 text-gray-900 focus:bg-white focus:border-blue-500 focus:outline-none font-bold text-blue-600"
+                    placeholder={isCreating ? 'Minimal 3 karakter' : 'Kosongkan bila tidak diubah'}
+                    className="w-full bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 text-gray-900 focus:bg-white focus:border-blue-500 focus:outline-none font-mono"
                   />
+                  <p className="mt-1 text-[10px] text-gray-500">
+                    Kata sandi tersimpan terenkripsi. Admin tidak dapat melihat password lama.
+                  </p>
                 </div>
               </div>
 

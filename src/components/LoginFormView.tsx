@@ -1,58 +1,65 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
-  Shield,
+  ShieldCheck,
   KeyRound,
-  UserCheck,
-  CheckCircle2,
-  AlertCircle,
   Eye,
   EyeOff,
   User,
-  BadgeCheck,
   Lock,
   ArrowRight,
   ShieldAlert,
-  Building2,
-  Fingerprint,
+  BookOpen,
+  Users,
+  LifeBuoy,
 } from 'lucide-react';
 import { store } from '../services/store';
-import { User as UserType } from '../types';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 interface LoginFormViewProps {
   onLoginSuccess: () => void;
 }
 
 export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) => {
-  const users = store.getUsers();
-  const adminUser = users.find((u) => u.role === 'ADMIN') || users[0];
-  const regularUsers = users.filter((u) => u.role === 'USER');
-
-  const [email, setEmail] = useState('admin1');
-  const [password, setPassword] = useState('admin');
+  const [loginName, setLoginName] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleManualLogin = (e: React.FormEvent) => {
+  const configured = isSupabaseConfigured();
+  // 'checking' sampai pemeriksaan pertama selesai, supaya tidak menampilkan
+  // "Sistem tidak tersedia" hanya karena data belum selesai dimuat.
+  const readStatus = (): 'checking' | 'ready' | 'offline' => {
+    if (!configured) return 'offline';
+    if (store.isInitialized()) return 'ready';
+    return store.getSyncState().lastError ? 'offline' : 'checking';
+  };
+  const [systemStatus, setSystemStatus] = useState<'checking' | 'ready' | 'offline'>(readStatus);
+
+  useEffect(() => {
+    const timer = setInterval(() => setSystemStatus(readStatus()), 1500);
+    return () => clearInterval(timer);
+  }, []);
+
+  const handleManualLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setIsLoading(true);
 
-    setTimeout(() => {
-      const res = store.login(email, password);
-      setIsLoading(false);
+    try {
+      const res = await store.login(loginName, password);
       if (res.success) {
+        setPassword('');
         onLoginSuccess();
-      } else {
-        setErrorMsg(res.message);
+        return;
       }
-    }, 400);
-  };
-
-  const handleSelectUsername = (user: UserType) => {
-    setEmail(user.email);
-    setPassword('');
-    setErrorMsg('');
+      setErrorMsg(res.message);
+    } catch {
+      setErrorMsg('Login gagal. Silakan coba lagi atau hubungi administrator unit.');
+    } finally {
+      setIsLoading(false);
+      setPassword('');
+    }
   };
 
   return (
@@ -60,47 +67,56 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
       {/* Top Bar Header */}
       <div className="w-full bg-[#14171d] border-b border-slate-800/80 px-4 py-3 flex items-center justify-between">
         <div className="flex items-center gap-3.5">
-          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-900 shadow-md border border-slate-700">
+          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white shadow-md border border-slate-600 ring-1 ring-white/10">
             <img
-              src="/app_logo.jpg?v=data_v2"
-              alt="Logo Konsep Data Register"
+              src="/app_logo.png?v=sibinops"
+              alt="Logo Polri — SISBINOPS"
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain p-0.5"
               onError={(e) => {
-                const target = e.target as HTMLImageElement;
-                if (!target.dataset.triedFallback) {
-                  target.dataset.triedFallback = 'true';
-                  target.src = '/app_logo.png?v=data_v2';
-                }
+                (e.target as HTMLImageElement).src = '/logo_polri.png?v=sibinops';
               }}
             />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-black tracking-wider text-white uppercase font-mono">
-                SI-PRESISI RESKRIM 37
+                SISBINOPS
               </h1>
               <span className="hidden sm:inline-block bg-amber-500/20 text-amber-300 font-extrabold text-[10px] font-mono px-2 py-0.5 rounded border border-amber-500/30">
                 POLRI DIGITAL PORTAL
               </span>
             </div>
             <p className="text-[11px] text-blue-400 font-bold font-mono tracking-tight">
-              SISTEM INFORMASI REGISTER & REKAPITULASI 37 PERKARA RESKRIM POLRI
+              SISTEM INFORMASI PEMBINAAN OPERASI • REGISTER & REKAPITULASI 37 PERKARA RESKRIM POLRI
             </p>
           </div>
         </div>
 
         <div className="hidden sm:flex items-center gap-2 bg-slate-800/60 px-3 py-1.5 rounded-full border border-slate-700/60 text-xs font-mono text-slate-300">
-          <BadgeCheck className="h-4 w-4 text-emerald-400" />
-          <span>Sistem Aktif • Akses Terenkripsi</span>
+          <span
+            className={`h-2 w-2 rounded-full ${
+              systemStatus === 'ready'
+                ? 'bg-emerald-400'
+                : systemStatus === 'checking'
+                  ? 'bg-amber-400 animate-pulse'
+                  : 'bg-rose-400'
+            }`}
+          />
+          <span>
+            {systemStatus === 'ready'
+              ? 'Sistem siap'
+              : systemStatus === 'checking'
+                ? 'Memeriksa sistem…'
+                : 'Sistem tidak tersedia'}
+          </span>
         </div>
       </div>
 
       {/* Main Container */}
       <div className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 flex flex-col justify-center my-auto">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-          
-          {/* Left Column: Formal Login Box */}
+          {/* Left Column: Login Box */}
           <div className="lg:col-span-5 flex flex-col justify-between bg-[#14171d] p-6 sm:p-8 rounded-2xl border border-slate-800 shadow-2xl relative overflow-hidden">
             <div className="absolute -top-24 -right-24 w-48 h-48 bg-blue-600/10 rounded-full blur-3xl pointer-events-none" />
 
@@ -109,26 +125,26 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-500/10 text-blue-400 border border-blue-500/20 text-xs font-mono font-bold">
                   <Lock className="h-3.5 w-3.5" /> LOGIN PETUGAS
                 </span>
-                <span className="text-[11px] font-mono text-slate-400">Ver. 2.4.0</span>
+                <span className="text-[11px] font-mono text-slate-400">Ver. 2.5.1</span>
               </div>
 
               <h2 className="text-2xl font-bold text-white tracking-tight mb-2">
                 Masuk ke Portal Reskrim
               </h2>
-              <p className="text-xs text-slate-400 leading-relaxed mb-6 font-mono">
-                Silakan masukkan kredensial akun terdaftar Anda untuk mengelola berkas register perkara.
+              <p className="text-xs text-slate-400 leading-relaxed mb-6">
+                Gunakan username dan kata sandi yang diberikan administrator unit Anda.
               </p>
 
               {errorMsg && (
-                <div className="mb-5 p-3.5 rounded-xl bg-red-950/80 border border-red-500/40 text-red-300 text-xs flex items-start gap-2.5 font-mono">
+                <div className="mb-5 p-3.5 rounded-xl bg-red-950/80 border border-red-500/40 text-red-300 text-xs flex items-start gap-2.5">
                   <ShieldAlert className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
+                  <span className="block">{errorMsg}</span>
                 </div>
               )}
 
-              <form onSubmit={handleManualLogin} className="space-y-4">
+              <form onSubmit={handleManualLogin} className="space-y-4" autoComplete="off">
                 <div>
-                  <label className="block text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-1.5">
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
                     Username
                   </label>
                   <div className="relative">
@@ -138,17 +154,19 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                     <input
                       type="text"
                       required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="contoh: admin1 atau user1"
-                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 font-mono transition"
+                      autoFocus
+                      autoComplete="username"
+                      value={loginName}
+                      onChange={(e) => setLoginName(e.target.value)}
+                      placeholder="Username terdaftar"
+                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold font-mono text-slate-300 uppercase tracking-wider mb-1.5">
-                    Kata Sandi / Password
+                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                    Kata Sandi
                   </label>
                   <div className="relative">
                     <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
@@ -157,15 +175,17 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                     <input
                       type={showPassword ? 'text' : 'password'}
                       required
+                      autoComplete="current-password"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       placeholder="Masukkan kata sandi..."
-                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 font-mono transition"
+                      className="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-10 py-2.5 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition"
                     />
                     <button
                       type="button"
                       onClick={() => setShowPassword(!showPassword)}
                       className="absolute inset-y-0 right-0 pr-3.5 flex items-center text-slate-400 hover:text-slate-200"
+                      aria-label="Tampilkan kata sandi"
                     >
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
@@ -174,8 +194,8 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
 
                 <button
                   type="submit"
-                  disabled={isLoading}
-                  className="w-full mt-2 py-3 px-4 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all font-mono"
+                  disabled={isLoading || !configured}
+                  className="w-full mt-2 py-3 px-4 bg-blue-600 hover:bg-blue-500 disabled:bg-slate-700 disabled:text-slate-400 text-white font-bold text-xs rounded-xl shadow-lg shadow-blue-600/30 flex items-center justify-center gap-2 transition-all"
                 >
                   {isLoading ? (
                     <span>Memverifikasi Akses...</span>
@@ -186,125 +206,86 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
                     </>
                   )}
                 </button>
+
+                {!configured && (
+                  <p className="text-[11px] text-amber-300 text-center">
+                    Sistem belum siap digunakan. Silakan hubungi administrator unit.
+                  </p>
+                )}
               </form>
             </div>
 
-            <div className="mt-8 pt-4 border-t border-slate-800 text-[11px] text-slate-500 font-mono text-center">
+            <div className="mt-8 pt-4 border-t border-slate-800 text-[11px] text-slate-500 text-center">
               Akses khusus personel terotorisasi Mabes / Polda / Polres Polri.
             </div>
           </div>
 
-          {/* Right Column: Preset Accounts Demo Panel (1 Admin Utama + 6 User Biasa) */}
+          {/* Right Column: informasi portal untuk pengguna */}
           <div className="lg:col-span-7 flex flex-col justify-between space-y-4">
             <div className="bg-[#14171d] p-6 rounded-2xl border border-slate-800 shadow-xl space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div>
-                  <h3 className="text-sm font-bold text-white flex items-center gap-2 font-mono uppercase">
-                    <Building2 className="h-4 w-4 text-blue-400" />
-                    <span>DAFTAR AKUN DEPARTEMEN / UNIT KERJA TERDAFTAR</span>
-                  </h3>
-                  <p className="text-xs text-slate-400 font-mono mt-0.5">
-                    Informasi akun per unit kerja. Klik kartu untuk mengisikan Username, kata sandi terproteksi dan wajib diketik manual.
+              <div className="border-b border-slate-800 pb-3">
+                <h3 className="text-sm font-bold text-white flex items-center gap-2 uppercase tracking-wide">
+                  <BookOpen className="h-4 w-4 text-blue-400" />
+                  <span>INFORMASI PORTAL</span>
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Panduan singkat sebelum mengelola berkas register perkara.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-blue-400 text-[11px] font-bold uppercase">
+                    <Users className="h-4 w-4" />
+                    <span>Akun Petugas</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Satu akun untuk satu petugas. Jangan meminjamkan akun — semua aktivitas tercatat
+                    atas nama pemegang akun.
                   </p>
                 </div>
-                <span className="self-start sm:self-auto bg-blue-500/10 text-blue-400 text-[10px] font-mono px-2.5 py-1 rounded border border-blue-500/20 font-bold">
-                  7 AKUN DEPARTEMEN
-                </span>
-              </div>
 
-              {/* SECTION 1: ADMIN UTAMA CARD (1 AKUN) */}
-              <div>
-                <div className="text-[10px] font-bold font-mono text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5">
-                  <Shield className="h-3.5 w-3.5 text-amber-400" />
-                  <span>AKUN ADMIN UTAMA (HAK AKSES PENUH):</span>
-                </div>
-
-                {adminUser && (
-                  <div
-                    onClick={() => handleSelectUsername(adminUser)}
-                    className="group cursor-pointer p-4 rounded-xl bg-gradient-to-r from-amber-950/20 via-slate-900 to-slate-900 border border-amber-500/40 hover:border-amber-400 transition-all shadow-md flex items-center justify-between"
-                  >
-                    <div className="flex items-center gap-3.5">
-                      <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300 font-bold border border-amber-400/40 text-lg shrink-0">
-                        👑
-                      </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h4 className="text-sm font-bold text-white group-hover:text-amber-300 transition">
-                            {adminUser.name}
-                          </h4>
-                          <span className="bg-amber-500/20 text-amber-300 text-[10px] font-mono font-extrabold px-2 py-0.5 rounded border border-amber-400/30">
-                            ADMIN UTAMA
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-400 font-mono mt-0.5">
-                          {adminUser.department} • NRP: {adminUser.nrp}
-                        </p>
-                        <p className="text-[11px] text-slate-400 font-mono mt-1">
-                          Username: <span className="font-bold text-white">{adminUser.email}</span> | Password: <span className="font-bold text-amber-400">••••••••</span>
-                        </p>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 text-amber-400 border border-amber-500/40 font-bold text-xs font-mono flex items-center gap-1 group-hover:bg-amber-500 group-hover:text-slate-950 transition shrink-0"
-                    >
-                      <span>ISIKAN USERNAME</span>
-                    </button>
+                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-emerald-400 text-[11px] font-bold uppercase">
+                    <ShieldCheck className="h-4 w-4" />
+                    <span>Keamanan Sesi</span>
                   </div>
-                )}
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Sesi berakhir otomatis setelah 8 jam. Selalu keluar (Logout) sebelum
+                    meninggalkan komputer.
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-amber-400 text-[11px] font-bold uppercase">
+                    <BookOpen className="h-4 w-4" />
+                    <span>Buku Register</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    B1–B19 untuk register utama, R20–R37 untuk register tambahan. Gunakan menu
+                    Register di sisi kiri.
+                  </p>
+                </div>
+
+                <div className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-1.5">
+                  <div className="flex items-center gap-2 text-slate-300 text-[11px] font-bold uppercase">
+                    <LifeBuoy className="h-4 w-4" />
+                    <span>Bantuan</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Lupa kata sandi, akun terkunci, atau data tidak muncul? Hubungi administrator
+                    unit Reskrim Anda.
+                  </p>
+                </div>
               </div>
 
-              {/* SECTION 2: 6 USER BIASA CARDS */}
-              <div>
-                <div className="text-[10px] font-bold font-mono text-slate-400 uppercase tracking-widest mb-2 flex items-center gap-1.5">
-                  <UserCheck className="h-3.5 w-3.5 text-blue-400" />
-                  <span>6 AKUN USER OPERATOR (SUBDIT & SATUAN):</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {regularUsers.map((usr, idx) => (
-                    <div
-                      key={usr.id}
-                      onClick={() => handleSelectUsername(usr)}
-                      className="group cursor-pointer p-3 rounded-xl bg-slate-900/80 border border-slate-800 hover:border-blue-500/60 hover:bg-slate-800/80 transition-all flex flex-col justify-between space-y-2 shadow-sm"
-                    >
-                      <div className="flex items-start justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-blue-600/20 text-blue-400 font-bold border border-blue-500/30 text-xs shrink-0">
-                            U{idx + 1}
-                          </div>
-                          <div>
-                            <h5 className="text-xs font-bold text-white group-hover:text-blue-300 transition">
-                              {usr.name}
-                            </h5>
-                            <p className="text-[10px] text-slate-400 font-mono">
-                              NRP: {usr.nrp || '8500112'}
-                            </p>
-                          </div>
-                        </div>
-                        <span className="bg-slate-800 text-slate-400 text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border border-slate-700">
-                          USER BIASA
-                        </span>
-                      </div>
-
-                      <div className="text-[11px] text-slate-300 font-mono bg-slate-950/60 px-2.5 py-1.5 rounded border border-slate-800/60 flex items-center justify-between">
-                        <div>
-                          <span className="block text-slate-300 font-medium truncate max-w-[140px]">{usr.department}</span>
-                          <span className="text-[10px] text-slate-500 font-mono">Pass: ••••••••</span>
-                        </div>
-                        <span className="text-blue-400 font-bold group-hover:underline text-[10px] shrink-0 ml-1">
-                          PILIH USER &rarr;
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4 text-[11px] text-slate-400 leading-relaxed">
+                <span className="text-slate-200 font-bold">Catatan:</span> seluruh data register
+                tersimpan terpusat dan hanya dapat diubah oleh petugas yang berwenang. Perubahan
+                langsung tersinkron ke seluruh perangkat.
               </div>
             </div>
           </div>
-
         </div>
       </div>
 

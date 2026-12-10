@@ -1,18 +1,35 @@
-import { AuditLog, RecordItem, RekapColumnConfig, Register, RegisterField, User } from '../types';
 import {
-  syncRecordsToSupabase,
-  syncUsersToSupabase,
-  syncRegistersToSupabase,
-  syncFieldsToSupabase,
-  syncRekapConfigsToSupabase,
-  syncAuditLogToSupabase,
+  AuditLog,
+  RekapColumnConfig,
+  RecordItem,
+  Register,
+  RegisterField,
+  User,
+} from '../types';
+import {
+  upsertRegistersToSupabase,
+  upsertFieldsToSupabase,
+  upsertRecordsToSupabase,
+  upsertRekapConfigsToSupabase,
+  upsertUserToSupabase,
+  upsertAuditLogToSupabase,
+  setPasswordInSupabase,
 } from './supabase';
 
 // ---------------------------------------------------------------------------
-// One-time migration of data that older versions of the app kept in the
-// browser (localStorage). The app NEVER writes to localStorage - this module
-// only reads the legacy keys, pushes them to Supabase, then deletes them so the
-// browser stops acting as a database.
+// One-time migration of the legacy browser database.
+//
+// Older versions of the app kept users/registers/fields/records/rekap in
+// localStorage. The current app treats Supabase as the only database, but it
+// must not throw away data that only exists in the browser yet.
+//
+// Flow:
+//   - read the legacy keys into memory on startup (do NOT delete them yet);
+//   - if Supabase has no register catalog, upload the legacy data;
+//   - only after a successful upload, remove the legacy keys.
+//
+// If Supabase is not configured, or the SQL install has not been run, the
+// legacy keys are left untouched so the migration can retry later.
 // ---------------------------------------------------------------------------
 
 const LEGACY_KEYS = {
@@ -22,101 +39,96 @@ const LEGACY_KEYS = {
   RECORDS: 'app_data_records_v3',
   REKAP_CONFIGS: 'app_data_rekap_configs_v1',
   AUDIT_LOGS: 'app_data_audit_logs_v1',
-  CURRENT_USER: 'app_data_current_user_v4',
-  IS_AUTH: 'app_data_is_auth_v4',
-  SEQUENCES: 'app_data_sequences_v1',
-  DELETED_IDS: 'app_data_deleted_record_ids_v1',
 };
 
-const ALL_LEGACY_KEYS = Object.values(LEGACY_KEYS);
+export interface LegacySnapshot {
+  users: User[];
+  registers: Register[];
+  fields: RegisterField[];
+  records: RecordItem[];
+  rekapConfigs: RekapColumnConfig[];
+  auditLogs: AuditLog[];
+}
 
-function readLegacy<T>(key: string): T | null {
+function readArray<T>(key: string): T[] {
   try {
-    if (typeof localStorage === 'undefined') return null;
+    if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    return JSON.parse(raw) as T;
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
   } catch {
-    return null;
+    return [];
   }
 }
 
-export function hasLegacyLocalStorageData(): boolean {
-  try {
-    if (typeof localStorage === 'undefined') return false;
-    return ALL_LEGACY_KEYS.some((key) => localStorage.getItem(key) !== null);
-  } catch {
-    return false;
-  }
-}
+/** Read the legacy browser database. Returns null when there is no data. */
+export function readLegacySnapshot(): LegacySnapshot | null {
+  const snapshot: LegacySnapshot = {
+    users: readArray<User>(LEGACY_KEYS.USERS),
+    registers: readArray<Register>(LEGACY_KEYS.REGISTERS),
+    fields: readArray<RegisterField>(LEGACY_KEYS.FIELDS),
+    records: readArray<RecordItem>(LEGACY_KEYS.RECORDS).filter(
+      (r) => !String(r.registerId || '').startsWith('_sys_')
+    ),
+    rekapConfigs: readArray<RekapColumnConfig>(LEGACY_KEYS.REKAP_CONFIGS),
+    auditLogs: readArray<AuditLog>(LEGACY_KEYS.AUDIT_LOGS),
+  };
 
-function clearLegacyLocalStorageData(): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    ALL_LEGACY_KEYS.forEach((key) => localStorage.removeItem(key));
-  } catch {
-    // ignore
-  }
+  const hasData =
+    snapshot.users.length > 0 ||
+    snapshot.registers.length > 0 ||
+    snapshot.fields.length > 0 ||
+    snapshot.records.length > 0 ||
+    snapshot.rekapConfigs.length > 0;
+
+  return hasData ? snapshot : null;
 }
 
 /**
- * Push data from the legacy localStorage database into Supabase.
- * Returns true when something was actually migrated.
+ * Upload a legacy snapshot to Supabase.
  *
- * Only call this on an empty Supabase database, otherwise remote data could be
- * overwritten by stale browser data.
+ * Returns true only when every core table (registers, fields, records, rekap,
+ * users) was written successfully. Audit logs and re-imported passwords are
+ * best-effort, because older projects may not have the auth RPC installed yet.
  */
-export async function migrateLegacyLocalStorageToSupabase(): Promise<boolean> {
-  if (!hasLegacyLocalStorageData()) return false;
+export async function importLegacySnapshotToSupabase(
+  snapshot: LegacySnapshot
+): Promise<boolean> {
+  let ok = true;
 
-  const users = readLegacy<User[]>(LEGACY_KEYS.USERS) || [];
-  const registers = readLegacy<Register[]>(LEGACY_KEYS.REGISTERS) || [];
-  const fields = readLegacy<RegisterField[]>(LEGACY_KEYS.FIELDS) || [];
-  const records = readLegacy<RecordItem[]>(LEGACY_KEYS.RECORDS) || [];
-  const rekapConfigs = readLegacy<RekapColumnConfig[]>(LEGACY_KEYS.REKAP_CONFIGS) || [];
-  const auditLogs = readLegacy<AuditLog[]>(LEGACY_KEYS.AUDIT_LOGS) || [];
-
-  let anythingPushed = false;
-  let allWritesOk = true;
-
-  if (users.length > 0) {
-    const ok = await syncUsersToSupabase(users);
-    anythingPushed = ok || anythingPushed;
-    allWritesOk = allWritesOk && ok;
+  // Registers first so fields always point at an existing catalog row.
+  if (snapshot.registers.length > 0) {
+    ok = (await upsertRegistersToSupabase(snapshot.registers)) && ok;
   }
-  if (registers.length > 0) {
-    const ok = await syncRegistersToSupabase(registers);
-    anythingPushed = ok || anythingPushed;
-    allWritesOk = allWritesOk && ok;
+  if (snapshot.fields.length > 0) {
+    ok = (await upsertFieldsToSupabase(snapshot.fields)) && ok;
   }
-  if (fields.length > 0) {
-    const ok = await syncFieldsToSupabase(fields);
-    anythingPushed = ok || anythingPushed;
-    allWritesOk = allWritesOk && ok;
+  if (snapshot.rekapConfigs.length > 0) {
+    ok = (await upsertRekapConfigsToSupabase(snapshot.rekapConfigs)) && ok;
   }
-  if (records.length > 0) {
-    const ok = await syncRecordsToSupabase(records);
-    anythingPushed = ok || anythingPushed;
-    allWritesOk = allWritesOk && ok;
-  }
-  if (rekapConfigs.length > 0) {
-    const ok = await syncRekapConfigsToSupabase(rekapConfigs);
-    anythingPushed = ok || anythingPushed;
-    allWritesOk = allWritesOk && ok;
+  if (snapshot.records.length > 0) {
+    ok = (await upsertRecordsToSupabase(snapshot.records)) && ok;
   }
 
-  if (auditLogs.length > 0) {
-    for (const log of auditLogs.slice(0, 200)) {
-      const ok = await syncAuditLogToSupabase(log);
-      allWritesOk = allWritesOk && ok;
+  for (const user of snapshot.users) {
+    const userOk = await upsertUserToSupabase(user);
+    ok = ok && userOk;
+  }
+
+  // Best effort: restore legacy passwords through the server-side hash RPC.
+  // If the RPC is not installed yet the account still exists and an admin can
+  // reset the password from User Management.
+  for (const user of snapshot.users) {
+    if (user.password) {
+      await setPasswordInSupabase(user.id, user.password);
     }
-    anythingPushed = true;
   }
 
-  // Only remove the legacy browser database after a fully successful migration.
-  if (anythingPushed && allWritesOk) {
-    clearLegacyLocalStorageData();
+  // Best effort: audit history is useful but not required for the app to run.
+  for (const log of snapshot.auditLogs.slice(0, 200)) {
+    await upsertAuditLogToSupabase(log);
   }
 
-  return anythingPushed;
+  return ok;
 }

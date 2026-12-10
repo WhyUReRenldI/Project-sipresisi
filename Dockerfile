@@ -37,6 +37,11 @@ COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules
 COPY --from=builder --chown=node:node /app/dist ./dist
 COPY --chown=node:node package.json ./
 
+# Generates dist/env.js from the container's runtime env on every boot, so
+# changing VITE_SUPABASE_* in Shipyard only needs a restart, not a rebuild.
+COPY --chown=node:node docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
 USER node
 
 EXPOSE 3000
@@ -44,4 +49,4 @@ EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1
 
-CMD ["node", "dist/server.cjs"]
+CMD ["/usr/local/bin/docker-entrypoint.sh", "node", "dist/server.cjs"]

@@ -12,32 +12,19 @@ import { UserManagementView } from './components/UserManagementView';
 import { ImportExportModal } from './components/ImportExportModal';
 import { LoginFormView } from './components/LoginFormView';
 import { RegisterColumnConfigView } from './components/RegisterColumnConfigView';
+import { DatabaseView } from './components/DatabaseView';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState(() => store.getCurrentUser());
   const [isAuth, setIsAuth] = useState(() => store.isAuthenticated());
-  const [isReady, setIsReady] = useState(() => store.isReady());
-  const [syncError, setSyncError] = useState<string | null>(() => store.getSyncError());
-  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [activeView, setActiveView] = useState('dashboard');
   const [selectedRegisterCode, setSelectedRegisterCode] = useState('B1');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
 
   useEffect(() => {
-    // Re-read synchronously in case initialization already completed before
-    // this effect subscribed to store notifications.
-    setCurrentUser(store.getCurrentUser());
-    setIsAuth(store.isAuthenticated());
-    setIsReady(store.isReady());
-    setSyncError(store.getSyncError());
-
-    void store.initialize();
-
     const unsub = subscribeStore(() => {
       setCurrentUser(store.getCurrentUser());
       setIsAuth(store.isAuthenticated());
-      setIsReady(store.isReady());
-      setSyncError(store.getSyncError());
     });
     return unsub;
   }, []);
@@ -64,24 +51,6 @@ export default function App() {
     setActiveView('dashboard');
   };
 
-  if (!isReady) {
-    return (
-      <div className="flex h-screen w-screen items-center justify-center bg-slate-950 text-slate-100 font-sans">
-        <div className="flex flex-col items-center gap-4">
-          <div className="h-10 w-10 animate-spin rounded-full border-2 border-slate-600 border-t-blue-500" />
-          <div className="text-center">
-            <p className="text-sm font-bold font-mono tracking-wider text-white">
-              MENGHUBUNGKAN KE DATABASE SUPABASE
-            </p>
-            <p className="mt-1 text-xs font-mono text-slate-400">
-              Memuat data register dari server...
-            </p>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   if (!isAuth || !currentUser) {
     return (
       <LoginFormView
@@ -93,29 +62,46 @@ export default function App() {
     );
   }
 
+  // Seluruh data dibaca dari database: tunggu pemuatan pertama selesai agar
+  // tabel tidak tampil kosong lalu terisi.
+  if (!store.isInitialized()) {
+    const sync = store.getSyncState();
+    return (
+      <div className="min-h-screen w-full bg-[#0d0f12] text-slate-200 flex flex-col items-center justify-center gap-4 p-6">
+        <div className="h-10 w-10 rounded-full border-2 border-slate-700 border-t-blue-500 animate-spin" />
+        <div className="text-center space-y-1">
+          <p className="text-sm font-bold">Memuat data register…</p>
+          <p className="text-xs text-slate-400">
+            Mengambil data terbaru dari pusat data.
+          </p>
+          {sync.lastError && (
+            <p className="text-xs text-amber-300 max-w-md">{sync.lastError}</p>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => void store.refreshAll()}
+            className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold"
+          >
+            Coba Lagi
+          </button>
+          <button
+            onClick={() => {
+              store.logout();
+              setActiveView('dashboard');
+            }}
+            className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
+          >
+            Keluar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-100 font-sans text-slate-800 antialiased">
       <div className="flex flex-col w-full h-full">
-        {syncError && !bannerDismissed && (
-          <div className="flex items-start justify-between gap-3 border-b border-amber-300 bg-amber-50 px-4 py-2 text-xs text-amber-900">
-            <div className="flex items-start gap-2">
-              <span className="font-bold">Database warning:</span>
-              <span>{syncError}</span>
-              {store.isUsingFallback() && (
-                <span className="font-mono text-[10px] text-amber-700">
-                  (mode data bawaan, tidak dipersist)
-                </span>
-              )}
-            </div>
-            <button
-              onClick={() => setBannerDismissed(true)}
-              className="shrink-0 font-bold text-amber-700 hover:text-amber-900"
-              aria-label="Tutup peringatan"
-            >
-              ✕
-            </button>
-          </div>
-        )}
         {/* Top Navigation */}
         <Navbar
           currentUser={currentUser}
@@ -196,6 +182,16 @@ export default function App() {
             {activeView === 'audit' && <AuditLogView />}
 
             {activeView === 'users' && <UserManagementView />}
+
+            {activeView === 'database' && (
+              currentUser?.role === 'ADMIN' ? (
+                <DatabaseView />
+              ) : (
+                <div className="p-8 text-center bg-white rounded-xl border border-red-200 text-red-600 font-bold max-w-lg mx-auto my-12 shadow-xs">
+                  🚫 Akses Ditolak: Halaman Database & SQL hanya untuk Admin Utama.
+                </div>
+              )
+            )}
 
             {activeView === 'import_export' && <ImportExportModal />}
           </main>

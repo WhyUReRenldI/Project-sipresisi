@@ -1,10 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Database, ShieldCheck, Search, RefreshCw, UserCheck, ChevronDown, LogOut, Globe, Menu, X, RotateCcw, Save, Check } from 'lucide-react';
+import { ShieldCheck, Search, RefreshCw, UserCheck, ChevronDown, LogOut, Globe, Menu, X, RotateCcw, Save, Check } from 'lucide-react';
 import { store } from '../services/store';
 import { User } from '../types';
 import { getLanguage, setLanguage, t, Language } from '../utils/i18n';
-import { isSupabaseConfigured } from '../lib/supabase';
-import { SupabaseModal } from './SupabaseModal';
 
 interface NavbarProps {
   currentUser: User;
@@ -25,8 +23,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 }) => {
   const [lang, setLangState] = useState<Language>(getLanguage());
   const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [supabaseModalOpen, setSupabaseModalOpen] = useState(false);
-  const isSupabaseActive = isSupabaseConfigured();
 
   useEffect(() => {
     const handleLangChange = () => setLangState(getLanguage());
@@ -42,6 +38,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   const confirmResetData = () => {
     store.resetToDefaultData();
     setResetModalOpen(false);
+    window.location.reload();
   };
 
   return (
@@ -61,18 +58,14 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          <div className="relative flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-slate-900 shadow-xs border border-slate-700">
+          <div className="relative flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-white shadow-xs border border-gray-200 ring-1 ring-black/5">
             <img
-              src="/app_logo.jpg?v=data_v2"
-              alt="Logo Konsep Data Register"
+              src="/app_logo.png?v=sibinops"
+              alt="Logo Polri — SISBINOPS"
               referrerPolicy="no-referrer"
-              className="h-full w-full object-cover"
+              className="h-full w-full object-contain p-0.5"
               onError={(e) => {
-                const target = e.target as HTMLImageElement;
-                if (!target.dataset.triedFallback) {
-                  target.dataset.triedFallback = 'true';
-                  target.src = '/app_logo.png?v=data_v2';
-                }
+                (e.target as HTMLImageElement).src = '/logo_polri.png?v=sibinops';
               }}
             />
           </div>
@@ -82,7 +75,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 {t('app.title')}
               </h1>
               <span className="hidden rounded bg-blue-600 px-1.5 py-0.5 text-[10px] font-extrabold text-white sm:inline-block font-mono shadow-xs">
-                37 REGISTER
+                 {store.getRegisters().length} REGISTER
               </span>
             </div>
             <p className="text-[9px] sm:text-[10px] text-gray-500 font-mono truncate max-w-[160px] sm:max-w-none">
@@ -126,22 +119,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             <span>{lang === 'id' ? 'ID' : 'EN'}</span>
           </button>
 
-          {/* Supabase Integration Button */}
-          <button
-            onClick={() => setSupabaseModalOpen(true)}
-            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-mono font-bold transition shadow-2xs cursor-pointer border ${
-              isSupabaseActive
-                ? 'bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100'
-                : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-            }`}
-            title="Pengaturan Database Supabase (CRUD Auto Sync)"
-          >
-            <Database className={`h-3.5 w-3.5 ${isSupabaseActive ? 'text-emerald-600' : 'text-slate-500'}`} />
-            <span className="hidden sm:inline">
-              Supabase: {isSupabaseActive ? 'ACTIVE' : 'SETUP'}
-            </span>
-          </button>
-
           {/* Active User Identity Info */}
           <div className="hidden sm:flex items-center gap-2 bg-gray-50 rounded-lg px-2.5 py-1.5 border border-gray-200">
             <ShieldCheck className={`h-4 w-4 ${currentUser.role === 'ADMIN' ? 'text-amber-600' : 'text-blue-600'}`} />
@@ -163,7 +140,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             onClick={() => setResetModalOpen(true)}
             className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 rounded-lg transition"
-            title="Muat Ulang Data dari Supabase"
+            title="Reset Data Ke Default Staging"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
@@ -189,13 +166,14 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <RotateCcw className="h-6 w-6" />
               </div>
               <div>
-                <h3 className="text-base font-black text-slate-900">Muat Ulang Data dari Supabase</h3>
-                <p className="text-xs text-slate-500">Singkronkan tampilan dengan database server</p>
+                <h3 className="text-base font-black text-slate-900">Muat Ulang Data Tampilan</h3>
+                <p className="text-xs text-slate-500">Bersihkan salinan sementara di perangkat ini</p>
               </div>
             </div>
-            <p className="text-xs text-slate-700 leading-relaxed bg-blue-50 p-3 rounded-xl border border-blue-100 font-medium">
-              Data bisnis tidak lagi disimpan di browser. Tindakan ini akan mengambil ulang seluruh
-              data register, kolom, dan akun dari Supabase sebagai sumber data utama.
+            <p className="text-xs text-slate-700 leading-relaxed bg-red-50 p-3 rounded-xl border border-red-100 font-medium">
+              Tindakan ini hanya membersihkan salinan sementara di browser ini agar data terbaru
+              dimuat ulang dari pusat data. <strong>Data asli tidak dihapus</strong> dan akan muncul
+              kembali setelah halaman dimuat ulang.
             </p>
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
@@ -206,19 +184,14 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
               <button
                 onClick={confirmResetData}
-                className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-md transition"
+                className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl shadow-md transition"
               >
-                Muat Ulang Sekarang
+                Ya, Muat Ulang
               </button>
             </div>
           </div>
         </div>
       )}
-      {/* Supabase Status & Setup Modal */}
-      <SupabaseModal
-        isOpen={supabaseModalOpen}
-        onClose={() => setSupabaseModalOpen(false)}
-      />
     </>
   );
 };
