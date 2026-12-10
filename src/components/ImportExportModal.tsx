@@ -370,13 +370,20 @@ export const ImportExportModal: React.FC = () => {
       app: 'DATA_REGISTER_37_REKAP_DINAMIS',
     };
 
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(fullBackup, null, 2));
+    // Pakai Blob, bukan data: URI. Data URI dibatasi panjangnya oleh browser
+    // dan gagal diam-diam (file kosong) begitu backup melewati beberapa MB,
+    // yang justru terjadi pada database yang layak di-backup.
+    const blob = new Blob([JSON.stringify(fullBackup, null, 2)], {
+      type: 'application/json;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute('href', url);
     downloadAnchor.setAttribute('download', `Backup_Register_Rekap_Dinamis_${new Date().toISOString().slice(0, 10)}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 500);
   };
 
   const [savePresetLoading, setSavePresetLoading] = useState(false);

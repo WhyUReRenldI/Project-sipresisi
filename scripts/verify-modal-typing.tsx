@@ -49,7 +49,7 @@ function check(name: string, ok: boolean, extra = '') {
   if (!ok) failures++;
 }
 
-const FIELDS = [
+const FIELDS: any[] = [
   { id: 'f_b1_1', registerId: 'B1', fieldKey: 'no_urut', fieldLabel: 'NO URUT', fieldType: 'text', displayOrder: 1, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
   { id: 'f_b1_2', registerId: 'B1', fieldKey: 'no_lp', fieldLabel: 'NOMOR LP', fieldType: 'text', displayOrder: 2, isRequired: true, isSearchable: true, isRekapSource: true, isActive: true },
   { id: 'f_b1_3', registerId: 'B1', fieldKey: 'perkara', fieldLabel: 'PERKARA', fieldType: 'text', displayOrder: 3, isRequired: false, isSearchable: true, isRekapSource: true, isActive: true },

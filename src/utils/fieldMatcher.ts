@@ -32,8 +32,15 @@ export function extractFieldValueFromRow(
 
   const normFieldKey = normalizeKey(fieldKey);
   const normFieldLabel = normalizeKey(fieldLabel);
-
   const rawKeys = Object.keys(rawRowObj);
+
+  // Kolom nomor urut bersifat sistem (auto-generated). Jangan pernah menebak
+  // nilainya dari kolom lain lewat pencocokan sinonim: fieldKey "no_urut"
+  // dimulai dengan "no" sehingga tanpa penjagaan ini ia akan menyalin nomor
+  // LP / nomor surat dan membuat penomoran impor melompat (001, 003, 004...).
+  // Nilai hanya boleh diambil bila pengguna benar-benar menyediakan header
+  // no_urut (sudah ditangani pada pencocokan persis di atas).
+  if (normFieldKey === 'nourut') return '';
 
   // 3. First Pass: Normalized Key or Label Match (Ignores spaces, dots, dashes, underscores, case)
   for (const rKey of rawKeys) {
