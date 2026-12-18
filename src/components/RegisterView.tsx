@@ -16,6 +16,10 @@ import {
   PlusCircle,
   ArrowUpDown,
   X,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
 } from 'lucide-react';
 import { store, subscribeStore } from '../services/store';
 import { RecordItem, RegisterField } from '../types';
@@ -35,6 +39,8 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [sortMode, setSortMode] = useState<'seq_asc' | 'seq_desc' | 'date_desc' | 'date_asc'>('seq_asc');
+  const [pageSize, setPageSize] = useState<number>(10);
+  const [currentPage, setCurrentPage] = useState<number>(1);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<RecordItem | undefined>(undefined);
@@ -72,6 +78,11 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     });
     return unsub;
   }, []);
+
+  // Reset ke halaman 1 setiap filter / pencarian / urutan / jumlah baris berubah
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [registerCode, searchTerm, startDate, endDate, sortMode, pageSize]);
 
   const register = store.getRegisterByCode(registerCode);
   const fields = register ? store.getFieldsByRegisterId(register.id) : [];
@@ -141,6 +152,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     }
     return 0;
   });
+
+  // Pagination (10 / 20 / 50 / 100 baris per halaman)
+  const totalRows = sortedRecords.length;
+  const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
+  const page = Math.min(Math.max(1, currentPage), totalPages);
+  const startIndex = totalRows === 0 ? 0 : (page - 1) * pageSize;
+  const endIndex = Math.min(startIndex + pageSize, totalRows);
+  const paginatedRecords = sortedRecords.slice(startIndex, endIndex);
 
   const hasGroupHeaders = fields.some((f) => !!f.groupHeader);
 
@@ -432,8 +451,24 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
             </select>
           </div>
 
+          <div className="flex items-center gap-1.5 text-xs font-bold text-gray-700 font-mono">
+            <span>Show:</span>
+            <select
+              value={pageSize}
+              onChange={(e) => setPageSize(Number(e.target.value))}
+              className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-bold text-gray-800 focus:border-blue-500 focus:outline-none shadow-2xs font-mono"
+              title="Jumlah baris per halaman"
+            >
+              <option value={10}>10</option>
+              <option value={20}>20</option>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+            </select>
+            <span>rows</span>
+          </div>
+
           <div className="text-xs text-gray-500 font-mono hidden sm:block">
-            Showing <strong className="text-gray-900">{sortedRecords.length}</strong> of {records.length} rows
+            Showing <strong className="text-gray-900">{totalRows === 0 ? 0 : startIndex + 1}–{endIndex}</strong> of {totalRows} rows
           </div>
         </div>
       </div>
@@ -528,13 +563,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
                   </td>
                 </tr>
               ) : (
-                sortedRecords.map((rec, idx) => (
+                paginatedRecords.map((rec, idx) => (
                   <tr
                     key={rec.id}
                     className="border-b border-gray-100 hover:bg-blue-50/70 transition-colors"
                   >
                     <td className="p-4 text-center text-gray-400 border-r border-gray-100 font-bold">
-                      {idx + 1}
+                      {startIndex + idx + 1}
                     </td>
 
                     {fields.map((f) => {
@@ -596,6 +631,57 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
               )}
             </tbody>
           </table>
+        </div>
+
+        {/* Pagination Bar */}
+        <div className="border-t border-gray-200 bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] text-gray-500 font-mono">
+            Showing <strong className="text-gray-900">{totalRows === 0 ? 0 : startIndex + 1}–{endIndex}</strong> of {totalRows} rows
+            <span className="ml-2 text-gray-400">({pageSize} per page)</span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setCurrentPage(1)}
+              disabled={page <= 1}
+              className="p-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+              title="Halaman pertama"
+            >
+              <ChevronsLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentPage(page - 1)}
+              disabled={page <= 1}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 text-[11px] font-bold text-gray-700 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition font-mono"
+              title="Halaman sebelumnya"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>Prev</span>
+            </button>
+            <span className="px-3 text-[11px] font-bold font-mono text-gray-700">
+              Page {page} / {totalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => setCurrentPage(page + 1)}
+              disabled={page >= totalPages}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 text-[11px] font-bold text-gray-700 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition font-mono"
+              title="Halaman berikutnya"
+            >
+              <span>Next</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setCurrentPage(totalPages)}
+              disabled={page >= totalPages}
+              className="p-1.5 rounded-lg border border-gray-200 text-gray-600 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-40 disabled:cursor-not-allowed transition"
+              title="Halaman terakhir"
+            >
+              <ChevronsRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
 
         {/* Footer Technical Status */}
