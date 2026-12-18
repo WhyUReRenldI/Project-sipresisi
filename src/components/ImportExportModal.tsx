@@ -18,65 +18,32 @@ import * as XLSX from 'xlsx';
 import { store } from '../services/store';
 import { formatSequenceNumber } from '../utils/sequence';
 import { extractFieldValueFromRow } from '../utils/fieldMatcher';
+import {
+  analyzeImportTable,
+  detectDelimiter,
+  parseDelimitedText,
+  normalizeCellValue,
+  ImportIssue,
+} from '../utils/importTable';
 
-/**
- * Safely parses a CSV/DSV line respecting double quotes and escaped quotes.
- * Prevents splitting on commas/semicolons located inside quoted fields.
- */
-function parseCSVLine(line: string, delimiter: string = ','): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    if (char === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i++; // skip escaped quote
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (char === delimiter && !inQuotes) {
-      result.push(current.trim().replace(/^"|"$/g, ''));
-      current = '';
-    } else {
-      current += char;
-    }
-  }
-  result.push(current.trim().replace(/^"|"$/g, ''));
-  return result;
-}
-
-function autoDetectDelimiter(text: string): string {
-  const firstLine = text.split(/\r?\n/)[0] || '';
-  const commas = (firstLine.match(/,/g) || []).length;
-  const semicolons = (firstLine.match(/;/g) || []).length;
-  const tabs = (firstLine.match(/\t/g) || []).length;
-
-  if (semicolons > commas && semicolons > tabs) return ';';
-  if (tabs > commas && tabs > semicolons) return '\t';
-  return ',';
-}
-
-interface ValidationIssue {
-  row: number;
-  colKey?: string;
-  fieldLabel?: string;
-  message: string;
-  severity: 'error' | 'warning';
-}
+type ValidationIssue = ImportIssue;
 
 export const ImportExportModal: React.FC = () => {
   const registers = store.getRegisters();
   const [selectedRegCode, setSelectedRegCode] = useState('B1');
   const [importText, setImportText] = useState('');
   const [previewData, setPreviewData] = useState<any[] | null>(null);
+  const [previewRegCode, setPreviewRegCode] = useState('B1');
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
   const [fileName, setFileName] = useState<string>('');
 
   const selectedRegister = store.getRegisterByCode(selectedRegCode);
   const fields = selectedRegister ? store.getFieldsByRegisterId(selectedRegister.id) : [];
+
+  // Preview/import selalu memakai register yang benar-benar diparse, bukan state
+  // dropdown yang bisa tertinggal satu render saat upload memicu auto-switch.
+  const previewRegister = store.getRegisterByCode(previewRegCode);
+  const previewFields = previewRegister ? store.getFieldsByRegisterId(previewRegister.id) : [];
 
   const [copiedCSV, setCopiedCSV] = useState(false);
 
@@ -187,30 +154,48 @@ export const ImportExportModal: React.FC = () => {
     return isSecond ? `Contoh data 2 ${fieldLabel}` : `Contoh data ${fieldLabel}`;
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>, targetCode: string) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setFileName(file.name);
+    setPreviewData(null);
+    setValidationIssues([]);
 
     if (file.name.toLowerCase().endsWith('.xlsx') || file.name.toLowerCase().endsWith('.xls')) {
       const reader = new FileReader();
       reader.onload = (event) => {
         try {
           const data = new Uint8Array(event.target?.result as ArrayBuffer);
-          const workbook = XLSX.read(data, { type: 'array' });
+          const workbook = XLSX.read(data, { type: 'array', cellDates: true });
           const firstSheetName = workbook.SheetNames[0];
           const worksheet = workbook.Sheets[firstSheetName];
-          
-          const rows2D: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
-          if (rows2D.length === 0) return;
 
-          const csvLines = rows2D.map((row) =>
-            row.map((val) => `"${String(val ?? '').replace(/"/g, '""')}"`).join(',')
-          );
-          const csvText = csvLines.join('\n');
+          const rows2D: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+          if (rows2D.length === 0) {
+            setPreviewData([]);
+            setValidationIssues([
+              {
+                row: 0,
+                message: `File Excel '${file.name}' kosong. Pastikan data diisi pada sheet pertama.`,
+                severity: 'error',
+              },
+            ]);
+            return;
+          }
+
+          // Tampilkan juga versi CSV di textarea, tetapi validasi dilakukan
+          // langsung dari tabel 2D agar sel berisi baris baru (multi-line)
+          // tidak terpecah menjadi baris palsu.
+          const csvText = rows2D
+            .map((row) =>
+              row
+                .map((val) => `"${normalizeCellValue(val).replace(/"/g, '""')}"`)
+                .join(',')
+            )
+            .join('\n');
           setImportText(csvText);
-          parseCSVText(csvText);
+          applyParsedTable(rows2D, targetCode);
         } catch (err) {
           alert('Gagal membaca file Excel (.xlsx). Pastikan file tidak terenkripsi atau rusak.');
         }
@@ -222,17 +207,41 @@ export const ImportExportModal: React.FC = () => {
         const text = event.target?.result as string;
         if (text) {
           setImportText(text);
-          parseCSVText(text);
+          parseCSVText(text, targetCode);
         }
       };
       reader.readAsText(file);
     }
   };
 
-  const parseCSVText = async (rawText: string) => {
+  const applyParsedTable = (rowsIn: any[][], targetCode: string) => {
+    const targetRegister = store.getRegisterByCode(targetCode);
+    const targetFields = targetRegister ? store.getFieldsByRegisterId(targetRegister.id) : [];
+    setPreviewRegCode(targetCode);
+
+    if (!targetRegister || targetFields.length === 0) {
+      setPreviewData([]);
+      setValidationIssues([
+        {
+          row: 0,
+          message: `Register tujuan '${targetCode}' tidak ditemukan atau belum memiliki kolom.`,
+          severity: 'error',
+        },
+      ]);
+      return;
+    }
+
+    const { rows, issues } = analyzeImportTable(rowsIn, targetFields, targetRegister.code);
+    setPreviewData(rows);
+    setValidationIssues(issues);
+  };
+
+  const parseCSVText = async (rawText: string, targetCode: string = selectedRegCode) => {
     if (!rawText.trim()) return;
 
     const issues: ValidationIssue[] = [];
+    const targetRegister = store.getRegisterByCode(targetCode);
+    const targetFields = targetRegister ? store.getFieldsByRegisterId(targetRegister.id) : [];
 
     try {
       if (rawText.trim().startsWith('[') || rawText.trim().startsWith('{')) {
@@ -256,100 +265,25 @@ export const ImportExportModal: React.FC = () => {
           }
         }
         const list = Array.isArray(parsed) ? parsed : [parsed];
+        setPreviewRegCode(targetCode);
         setPreviewData(list);
         setValidationIssues([]);
         return;
       }
 
-      const lines = rawText.trim().split(/\r?\n/);
-      if (lines.length < 2) {
+      if (!targetRegister || targetFields.length === 0) {
         issues.push({
           row: 0,
-          message: 'Format CSV / Excel minimal membutuhkan 1 baris header dan 1 baris data!',
+          message: `Register tujuan '${targetCode}' tidak ditemukan atau belum memiliki kolom.`,
           severity: 'error',
         });
         setValidationIssues(issues);
         return;
       }
 
-      const delimiter = autoDetectDelimiter(rawText);
-      const rawHeaders = parseCSVLine(lines[0], delimiter);
-      const parsedRows: any[] = [];
-
-      // Validate header fields vs selectedRegister fields
-      const knownKeys = fields.map((f) => f.fieldKey.toLowerCase());
-      rawHeaders.forEach((hKey) => {
-        if (hKey && hKey.toLowerCase() !== 'no_urut' && !knownKeys.includes(hKey.toLowerCase())) {
-          issues.push({
-            row: 1,
-            colKey: hKey,
-            message: `Header '${hKey}' tidak ditemukan di skema Register ${selectedRegister?.code}. Nilai akan dimasukkan sebagai data kustom.`,
-            severity: 'warning',
-          });
-        }
-      });
-
-      let dataRowCounter = 0;
-
-      for (let i = 1; i < lines.length; i++) {
-        if (!lines[i].trim()) continue;
-        const cols = parseCSVLine(lines[i], delimiter);
-
-        // Skip label explanation row if user kept the sample label row
-        if (i === 1 && cols.some((c, idx) => fields[idx] && c === fields[idx].fieldLabel)) {
-          continue;
-        }
-
-        dataRowCounter++;
-        const currentCSVLine = i + 1; // 1-indexed line in file
-
-        // Column count check
-        if (cols.length !== rawHeaders.length) {
-          issues.push({
-            row: currentCSVLine,
-            message: `Baris ${currentCSVLine} (Data ke-${dataRowCounter}): Memiliki ${cols.length} kolom, padahal header memiliki ${rawHeaders.length} kolom. Format kolom tidak seimbang.`,
-            severity: 'error',
-          });
-        }
-
-        const rawRowObj: any = {};
-        rawHeaders.forEach((h, idx) => {
-          rawRowObj[h] = cols[idx] || '';
-        });
-
-        const rowObj: any = {};
-        fields.forEach((f) => {
-          rowObj[f.fieldKey] = extractFieldValueFromRow(rawRowObj, f);
-        });
-
-        // Also preserve raw keys for fallback
-        rawHeaders.forEach((h) => {
-          if (rowObj[h] === undefined) {
-            rowObj[h] = rawRowObj[h];
-          }
-        });
-
-        // Check required fields (EXCLUDING no_urut because system auto-fills it!)
-        fields.forEach((f) => {
-          if (f.isRequired && f.fieldKey !== 'no_urut') {
-            const val = rowObj[f.fieldKey];
-            if (!val || String(val).trim() === '') {
-              issues.push({
-                row: currentCSVLine,
-                colKey: f.fieldKey,
-                fieldLabel: f.fieldLabel,
-                message: `Baris ${currentCSVLine} (Data ke-${dataRowCounter}): Field Wajib '${f.fieldLabel}' (${f.fieldKey}) kosong.`,
-                severity: 'warning',
-              });
-            }
-          }
-        });
-
-        parsedRows.push(rowObj);
-      }
-
-      setPreviewData(parsedRows);
-      setValidationIssues(issues);
+      const delimiter = detectDelimiter(rawText);
+      const rowsIn = parseDelimitedText(rawText, delimiter);
+      applyParsedTable(rowsIn, targetCode);
     } catch (err) {
       issues.push({
         row: 0,
@@ -408,7 +342,7 @@ export const ImportExportModal: React.FC = () => {
   };
 
   const handleConfirmImport = () => {
-    if (!previewData || !selectedRegister) return;
+    if (!previewData || !previewRegister) return;
 
     // Check critical errors
     const criticalErrors = validationIssues.filter((i) => i.severity === 'error');
@@ -426,7 +360,7 @@ export const ImportExportModal: React.FC = () => {
     let successCount = 0;
 
     // Fetch next sequence number for this register to auto-fill no_urut
-    const { nextNum } = store.getRegisterNextSequenceNumber(selectedRegister.id);
+    const { nextNum } = store.getRegisterNextSequenceNumber(previewRegister.id);
 
     previewData.forEach((row, idx) => {
       const rowValues: Record<string, any> = {};
@@ -435,7 +369,7 @@ export const ImportExportModal: React.FC = () => {
       const autoSeqNum = nextNum + idx;
       const autoNoUrut = formatSequenceNumber(autoSeqNum);
 
-      fields.forEach((f) => {
+      previewFields.forEach((f) => {
         const userProvidedVal = row[f.fieldKey] || extractFieldValueFromRow(row, f) || '';
 
         if (f.fieldKey === 'no_urut') {
@@ -453,12 +387,12 @@ export const ImportExportModal: React.FC = () => {
       // Always explicitly set _sequence_number
       rowValues['_sequence_number'] = autoSeqNum;
 
-      store.createRecord(selectedRegister.id, rowValues);
+      store.createRecord(previewRegister.id, rowValues);
       successCount++;
     });
 
     alert(
-      `Berhasil mengimpor ${successCount} data ke Register ${selectedRegister.code} (${selectedRegister.name})!\n\nNo. Urut otomatis dibuat berurutan oleh sistem. Logged by ${currentUser.name}.`
+      `Berhasil mengimpor ${successCount} data ke Register ${previewRegister.code} (${previewRegister.name})!\n\nNo. Urut otomatis dibuat berurutan oleh sistem.\n\nLogged by ${currentUser?.name || 'Sistem Operator'}.`
     );
     setImportText('');
     setPreviewData(null);
@@ -505,6 +439,7 @@ export const ImportExportModal: React.FC = () => {
               value={selectedRegCode}
               onChange={(e) => {
                 setSelectedRegCode(e.target.value);
+                setPreviewRegCode(e.target.value);
                 setPreviewData(null);
                 setValidationIssues([]);
               }}
@@ -684,6 +619,7 @@ export const ImportExportModal: React.FC = () => {
               value={selectedRegCode}
               onChange={(e) => {
                 setSelectedRegCode(e.target.value);
+                setPreviewRegCode(e.target.value);
                 setPreviewData(null);
                 setValidationIssues([]);
               }}
@@ -715,6 +651,7 @@ export const ImportExportModal: React.FC = () => {
               accept=".xlsx, .xls, .csv, .txt"
               onChange={(e) => {
                 const file = e.target.files?.[0];
+                let targetCode = selectedRegCode;
                 if (file) {
                   const matchCode = registers.find((r) =>
                     file.name.toUpperCase().includes(`REGISTER_${r.code}`) ||
@@ -722,10 +659,11 @@ export const ImportExportModal: React.FC = () => {
                     file.name.toUpperCase().includes(`-${r.code}.`)
                   );
                   if (matchCode) {
+                    targetCode = matchCode.code;
                     setSelectedRegCode(matchCode.code);
                   }
                 }
-                handleFileUpload(e);
+                handleFileUpload(e, targetCode);
               }}
               className="w-full text-xs text-gray-600 border border-gray-300 rounded-lg p-2 bg-gray-50 file:mr-3 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-bold file:bg-blue-600 file:text-white hover:file:bg-blue-700 cursor-pointer"
             />
@@ -751,7 +689,7 @@ export const ImportExportModal: React.FC = () => {
           </div>
 
           <button
-            onClick={() => parseCSVText(importText)}
+            onClick={() => parseCSVText(importText, selectedRegCode)}
             className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-[#141414] hover:bg-gray-800 px-4 py-2.5 text-xs font-bold text-white transition shadow-2xs font-mono"
           >
             <RefreshCw className="h-4 w-4 text-blue-400" />
@@ -818,7 +756,7 @@ export const ImportExportModal: React.FC = () => {
                   No. Urut Auto-Generated
                 </span>
                 <span className="text-xs font-mono font-bold bg-blue-600 text-white px-2.5 py-1 rounded shadow-2xs">
-                  Target: {selectedRegister?.code} - {selectedRegister?.name}
+                  Target: {previewRegister?.code} - {previewRegister?.name}
                 </span>
               </div>
             </div>
@@ -828,7 +766,7 @@ export const ImportExportModal: React.FC = () => {
                 <thead>
                   <tr className="bg-gray-100 text-gray-700 border-b border-gray-200">
                     <th className="p-2 border-r border-gray-200 text-center w-12">#</th>
-                    {fields.map((f) => (
+                    {previewFields.map((f) => (
                       <th key={f.id} className="p-2 border-r border-gray-200 whitespace-nowrap">
                         <div className="flex flex-col">
                           <span>{f.fieldLabel} ({f.fieldKey})</span>
@@ -855,7 +793,7 @@ export const ImportExportModal: React.FC = () => {
                         <td className="p-2 text-center text-gray-400 border-r border-gray-100 font-bold">
                           {idx + 1}
                         </td>
-                        {fields.map((f) => {
+                        {previewFields.map((f) => {
                           const val = row[f.fieldKey] || row[f.fieldLabel];
                           const isNoUrut = f.fieldKey === 'no_urut';
                           const isMissingVal = f.isRequired && !isNoUrut && (!val || String(val).trim() === '');
@@ -869,7 +807,7 @@ export const ImportExportModal: React.FC = () => {
                             >
                               {isNoUrut ? (
                                 <span className="text-emerald-700 font-bold bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200 text-[10px]">
-                                  {val || `(Auto: ${formatSequenceNumber((store.getRegisterNextSequenceNumber(selectedRegister?.id || '').nextNum) + idx)})`}
+                                  {val || `(Auto: ${formatSequenceNumber((store.getRegisterNextSequenceNumber(previewRegister?.id || '').nextNum) + idx)})`}
                                 </span>
                               ) : (
                                 val || (
@@ -913,7 +851,7 @@ export const ImportExportModal: React.FC = () => {
                   className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition shadow-xs"
                 >
                   <CheckCircle className="h-4 w-4" />
-                  <span>IMPOR SEKARANG KE REGISTER {selectedRegister?.code}</span>
+                  <span>IMPOR SEKARANG KE REGISTER {previewRegister?.code}</span>
                 </button>
               </div>
             </div>
