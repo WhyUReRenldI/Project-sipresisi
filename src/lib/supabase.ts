@@ -602,16 +602,33 @@ export async function upsertRecordToSupabase(record: RecordItem): Promise<boolea
   return !error;
 }
 
-export async function upsertRecordsToSupabase(records: RecordItem[]): Promise<boolean> {
+export async function upsertRecordsToSupabase(
+  records: RecordItem[],
+  onProgress?: (done: number, total: number) => void
+): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || records.length === 0) return false;
-  for (let i = 0; i < records.length; i += 200) {
-    const batch = records.slice(i, i + 200).map(recordToRow);
-    const { error } = await client.from('records').upsert(batch, { onConflict: 'id' });
-    if (error) {
-      console.warn('Supabase bulk upsert records:', errorText(error));
+  // Batch 200 baris per request agar impor ribuan baris tidak membanjiri API
+  // (1 request/baris membuat browser mengantre ribuan fetch dan gagal di tengah).
+  const chunkSize = 200;
+  for (let i = 0; i < records.length; i += chunkSize) {
+    const batch = records.slice(i, i + chunkSize).map(recordToRow);
+    let lastError: any = null;
+    let ok = false;
+    for (let attempt = 0; attempt < 3 && !ok; attempt++) {
+      const { error } = await client.from('records').upsert(batch, { onConflict: 'id' });
+      if (!error) {
+        ok = true;
+      } else {
+        lastError = error;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      }
+    }
+    if (!ok) {
+      console.warn('Supabase bulk upsert records:', errorText(lastError));
       return false;
     }
+    if (onProgress) onProgress(Math.min(i + chunkSize, records.length), records.length);
   }
   return true;
 }

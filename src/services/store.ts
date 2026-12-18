@@ -836,6 +836,80 @@ class DataStore {
     return newRecord;
   }
 
+  /**
+   * Impor banyak record sekaligus (dipakai importer Excel/CSV). Berbeda dengan
+   * memanggil createRecord per baris, method ini mengirim record dalam batch
+   * ke Supabase dan menunggu sampai selesai, sehingga ribuan baris tidak
+   * hilang di tengah jalan karena antrean fetch yang tidak ditunggu.
+   */
+  async importRecordsBulk(
+    registerId: string,
+    rowsValues: Record<string, any>[],
+    onProgress?: (done: number, total: number) => void
+  ): Promise<{ success: boolean; count: number; message: string }> {
+    if (rowsValues.length === 0) {
+      return { success: true, count: 0, message: 'Tidak ada baris untuk diimpor.' };
+    }
+
+    const user = this.getCurrentUser();
+    const userName = user ? user.name : 'Sistem Operator';
+    const now = new Date().toISOString();
+    const stamp = Date.now();
+    const reg = this.getRegisters().find((r) => r.id === registerId) || this.getRegisterByCode(registerId);
+
+    const newRecords: RecordItem[] = rowsValues.map((values, idx) => {
+      const refRegisterCode = values._refRegisterCode || '';
+      const refRecordId = values._refRecordId || '';
+      const refKeyValue = values._refKeyValue || '';
+      return {
+        id: `rec_${registerId.toLowerCase()}_${stamp}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+        registerId,
+        values: {
+          ...values,
+          _refRegisterCode: refRegisterCode,
+          _refRecordId: refRecordId,
+          _refKeyValue: refKeyValue,
+        },
+        createdBy: userName,
+        createdAt: now,
+        updatedBy: userName,
+        updatedAt: now,
+        refRegisterCode: refRegisterCode || undefined,
+        refRecordId: refRecordId || undefined,
+        refKeyValue: refKeyValue || undefined,
+        _synced: true,
+      } as RecordItem;
+    });
+
+    // Tampilkan optimistis di UI, lalu kirim batch ke database dan tunggu hasil.
+    this.state.records = [...newRecords, ...this.state.records];
+    notifyListeners();
+
+    const ok = await db.upsertRecordsToSupabase(newRecords, onProgress);
+    if (!ok) {
+      this.failAndReload('Gagal menyimpan data impor ke database.');
+      return {
+        success: false,
+        count: 0,
+        message: 'Sebagian/semua data gagal disimpan ke database. Data yang sudah tampil akan dimuat ulang dari database.',
+      };
+    }
+
+    this.addAuditLog(
+      'IMPORT',
+      reg?.code || registerId,
+      undefined,
+      `Impor ${newRecords.length} data ke ${reg?.code || registerId} (${reg?.name || registerId})`
+    );
+    // Sinkronkan ulang dari database agar status akhir sama persis dengan pusat data.
+    await this.hydrate();
+    return {
+      success: true,
+      count: newRecords.length,
+      message: `Berhasil mengimpor ${newRecords.length} data ke Register ${reg?.code || registerId} (${reg?.name || registerId}).`,
+    };
+  }
+
   updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
     const idx = this.state.records.findIndex((r) => r.id === recordId);
     if (idx === -1) return undefined;

@@ -36,6 +36,8 @@ export const ImportExportModal: React.FC = () => {
   const [previewRegCode, setPreviewRegCode] = useState('B1');
   const [validationIssues, setValidationIssues] = useState<ValidationIssue[]>([]);
   const [fileName, setFileName] = useState<string>('');
+  const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
 
   const selectedRegister = store.getRegisterByCode(selectedRegCode);
   const fields = selectedRegister ? store.getFieldsByRegisterId(selectedRegister.id) : [];
@@ -341,8 +343,8 @@ export const ImportExportModal: React.FC = () => {
     }
   };
 
-  const handleConfirmImport = () => {
-    if (!previewData || !previewRegister) return;
+  const handleConfirmImport = async () => {
+    if (!previewData || !previewRegister || isImporting) return;
 
     // Check critical errors
     const criticalErrors = validationIssues.filter((i) => i.severity === 'error');
@@ -357,12 +359,12 @@ export const ImportExportModal: React.FC = () => {
     }
 
     const currentUser = store.getCurrentUser();
-    let successCount = 0;
 
     // Fetch next sequence number for this register to auto-fill no_urut
     const { nextNum } = store.getRegisterNextSequenceNumber(previewRegister.id);
 
-    previewData.forEach((row, idx) => {
+    // Siapkan semua baris lebih dulu (tanpa mengirim request satu per satu).
+    const rowsValues: Record<string, any>[] = previewData.map((row, idx) => {
       const rowValues: Record<string, any> = {};
 
       // Calculate automatic sequence number for this record
@@ -386,13 +388,28 @@ export const ImportExportModal: React.FC = () => {
 
       // Always explicitly set _sequence_number
       rowValues['_sequence_number'] = autoSeqNum;
-
-      store.createRecord(previewRegister.id, rowValues);
-      successCount++;
+      return rowValues;
     });
 
+    setIsImporting(true);
+    setImportProgress({ done: 0, total: rowsValues.length });
+
+    const res = await store.importRecordsBulk(
+      previewRegister.id,
+      rowsValues,
+      (done, total) => setImportProgress({ done, total })
+    );
+
+    setIsImporting(false);
+    setImportProgress(null);
+
+    if (!res.success) {
+      alert(`⚠️ Impor gagal: ${res.message}`);
+      return;
+    }
+
     alert(
-      `Berhasil mengimpor ${successCount} data ke Register ${previewRegister.code} (${previewRegister.name})!\n\nNo. Urut otomatis dibuat berurutan oleh sistem.\n\nLogged by ${currentUser?.name || 'Sistem Operator'}.`
+      `${res.message}\n\nNo. Urut otomatis dibuat berurutan oleh sistem.\n\nLogged by ${currentUser?.name || 'Sistem Operator'}.`
     );
     setImportText('');
     setPreviewData(null);
@@ -839,19 +856,26 @@ export const ImportExportModal: React.FC = () => {
               <div className="flex gap-2 font-mono">
                 <button
                   onClick={() => {
+                    if (isImporting) return;
                     setPreviewData(null);
                     setValidationIssues([]);
                   }}
-                  className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-xs font-bold text-gray-700 hover:bg-gray-50"
+                  disabled={isImporting}
+                  className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-xs font-bold text-gray-700 hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   BATAL
                 </button>
                 <button
                   onClick={handleConfirmImport}
-                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition shadow-xs"
+                  disabled={isImporting}
+                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition shadow-xs disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <CheckCircle className="h-4 w-4" />
-                  <span>IMPOR SEKARANG KE REGISTER {previewRegister?.code}</span>
+                  <span>
+                    {isImporting && importProgress
+                      ? `MENGIMPOR... (${importProgress.done}/${importProgress.total})`
+                      : `IMPOR SEKARANG KE REGISTER ${previewRegister?.code}`}
+                  </span>
                 </button>
               </div>
             </div>
