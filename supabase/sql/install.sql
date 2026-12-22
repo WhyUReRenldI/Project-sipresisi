@@ -106,16 +106,40 @@ create table if not exists public.records (
   deleted_at        timestamptz,
   ref_register_code text,
   ref_record_id     text,
-  ref_key_value     text
+  ref_key_value     text,
+  dedup_key         text,
+  import_batch_id   text
 );
 
 alter table public.records add column if not exists updated_at timestamptz not null default now();
 alter table public.records add column if not exists values     jsonb not null default '{}'::jsonb;
+alter table public.records add column if not exists dedup_key       text;
+alter table public.records add column if not exists import_batch_id text;
 
 create index if not exists records_register_idx on public.records (register_id) where deleted_at is null;
 create index if not exists records_updated_idx  on public.records (updated_at desc);
 create index if not exists records_ref_idx      on public.records (ref_record_id);
 create index if not exists records_values_gin   on public.records using gin (values jsonb_path_ops);
+create index if not exists records_import_batch_idx on public.records (import_batch_id) where import_batch_id is not null;
+
+-- 5b. TABEL: import_batches (riwayat impor massal untuk fitur UNDO) ----------
+create table if not exists public.import_batches (
+  id            text primary key,
+  register_id   text not null,
+  register_code text,
+  file_name     text,
+  row_count     integer not null default 0,
+  skipped_count integer not null default 0,
+  imported_by   text,
+  imported_by_id text,
+  created_at    timestamptz not null default now(),
+  status        text not null default 'ACTIVE',
+  undone_by     text,
+  undone_at     timestamptz
+);
+
+create index if not exists import_batches_time_idx on public.import_batches (created_at desc);
+create index if not exists import_batches_register_idx on public.import_batches (register_id);
 
 -- 6. TABEL: audit_logs (jejak aktivitas seluruh akun) ------------------------
 create table if not exists public.audit_logs (
@@ -199,7 +223,7 @@ do $$
 declare
   t text;
 begin
-  foreach t in array array['records','registers','fields','users','audit_logs','rekap_configs']
+  foreach t in array array['records','registers','fields','users','audit_logs','rekap_configs','import_batches']
   loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', t);
@@ -209,6 +233,58 @@ begin
     end;
   end loop;
 end;
+$$;
+
+-- 8d. Dedup key + undo import ----------------------------------------------
+-- dedup_key = nomor identitas utama (No. LP / No. Surat / No. SPDP / dst.)
+-- yang dinormalisasi (uppercase, spasi dirapatkan). Dipakai untuk mencegah
+-- impor ganda. Aturan pemilihan kolom sama dengan src/utils/dedup.ts.
+create or replace function public.app_identity_value(v jsonb)
+returns text
+language sql
+immutable
+as $$
+  select nullif(upper(btrim(regexp_replace(
+    coalesce(
+      nullif(btrim(v->>'no_lp'), ''),
+      nullif(btrim(v->>'nomor_laporan_polisi'), ''),
+      nullif(btrim(v->>'no_laporan_polisi_2'), ''),
+      nullif(btrim(v->>'no_spdp'), ''),
+      nullif(btrim(v->>'no_tahanan'), ''),
+      nullif(btrim(v->>'no_penangkapan'), ''),
+      nullif(btrim(v->>'no_surat'), ''),
+      nullif(btrim(v->>'penerimaan_no_surat'), ''),
+      nullif(btrim(v->>'nomor'), '')
+    ), '\s+', ' ', 'g'
+  ))), '');
+$$;
+
+update public.records
+   set dedup_key = public.app_identity_value(values)
+ where dedup_key is null
+   and deleted_at is null
+   and public.app_identity_value(values) is not null;
+
+-- Unique index hanya dibuat bila data yang ada tidak mengandung duplikat.
+-- Bila masih ada duplikat (mis. import ganda yang belum dibersihkan), index
+-- dilewati dan aplikasi tetap mendeteksi duplikat di sisi klien.
+do $$
+begin
+  if not exists (
+    select 1
+      from public.records
+     where deleted_at is null
+       and dedup_key is not null
+     group by register_id, dedup_key
+    having count(*) > 1
+  ) then
+    execute 'create unique index if not exists records_dedup_unique
+               on public.records (register_id, dedup_key)
+               where deleted_at is null and dedup_key is not null';
+  else
+    raise notice 'records_dedup_unique dilewati: masih ada data duplikat. Bersihkan duplikat lalu jalankan ulang SQL ini.';
+  end if;
+end
 $$;
 
 -- 9. Bersihkan baris "mirror" lama ------------------------------------------
@@ -229,6 +305,7 @@ alter table public.users         enable row level security;
 alter table public.registers     enable row level security;
 alter table public.fields        enable row level security;
 alter table public.records       enable row level security;
+alter table public.import_batches enable row level security;
 alter table public.audit_logs    enable row level security;
 alter table public.rekap_configs enable row level security;
 
@@ -246,6 +323,10 @@ create policy "app_anon_all_fields" on public.fields
 
 drop policy if exists "app_anon_all_records" on public.records;
 create policy "app_anon_all_records" on public.records
+  for all to anon, authenticated using (true) with check (true);
+
+drop policy if exists "app_anon_all_import_batches" on public.import_batches;
+create policy "app_anon_all_import_batches" on public.import_batches
   for all to anon, authenticated using (true) with check (true);
 
 drop policy if exists "app_anon_all_audit_logs" on public.audit_logs;
@@ -355,6 +436,8 @@ select 'records',    count(*) from public.records
  where deleted_at is null
    and register_id not in ('_sys_registers', '_sys_fields')
 union all
+select 'import_batches', count(*) from public.import_batches
+union all
 select 'audit_logs', count(*) from public.audit_logs
 union all
 select 'rekap_configs', count(*) from public.rekap_configs;
@@ -389,6 +472,12 @@ as $$
     'records',       to_regclass('public.records')       is not null,
     'audit_logs',    to_regclass('public.audit_logs')    is not null,
     'rekap_configs', to_regclass('public.rekap_configs') is not null,
+    'import_batches', to_regclass('public.import_batches') is not null,
+    'dedup_columns',
+      exists (select 1 from information_schema.columns
+               where table_schema = 'public' and table_name = 'records' and column_name = 'dedup_key')
+      and exists (select 1 from information_schema.columns
+               where table_schema = 'public' and table_name = 'records' and column_name = 'import_batch_id'),
     'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null
   );
 $$;

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   FileSpreadsheet,
   Upload,
@@ -13,11 +13,15 @@ import {
   Sparkles,
   Copy,
   Check,
+  History,
+  Undo2,
+  ShieldAlert,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
-import { store } from '../services/store';
+import { store, subscribeStore } from '../services/store';
 import { formatSequenceNumber } from '../utils/sequence';
 import { extractFieldValueFromRow } from '../utils/fieldMatcher';
+import { analyzeDuplicateRows, getDedupKey, getIdentityFieldKey } from '../utils/dedup';
 import {
   analyzeImportTable,
   detectDelimiter,
@@ -25,6 +29,7 @@ import {
   normalizeCellValue,
   ImportIssue,
 } from '../utils/importTable';
+import { ImportBatch } from '../types';
 
 type ValidationIssue = ImportIssue;
 
@@ -38,6 +43,14 @@ export const ImportExportModal: React.FC = () => {
   const [fileName, setFileName] = useState<string>('');
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [skipDuplicates, setSkipDuplicates] = useState(true);
+  const [undoingBatchId, setUndoingBatchId] = useState<string | null>(null);
+  const [batchMsg, setBatchMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeStore(() => setTick((t) => t + 1));
+  }, []);
 
   const selectedRegister = store.getRegisterByCode(selectedRegCode);
   const fields = selectedRegister ? store.getFieldsByRegisterId(selectedRegister.id) : [];
@@ -47,7 +60,40 @@ export const ImportExportModal: React.FC = () => {
   const previewRegister = store.getRegisterByCode(previewRegCode);
   const previewFields = previewRegister ? store.getFieldsByRegisterId(previewRegister.id) : [];
 
+  // Analisis duplikat calon data impor (per nomor identitas register).
+  const duplicateAnalysis = useMemo(() => {
+    if (!previewData || !previewRegister) return null;
+    const existing = store.getRecords(previewRegister.id);
+    return analyzeDuplicateRows(previewFields, existing, previewData);
+  }, [previewData, previewRegCode, previewFields.length]);
+
+  const previewIdentityKey = previewRegister ? getIdentityFieldKey(previewFields) : null;
+  const previewDuplicateIndexes = useMemo(() => {
+    const set = new Set<number>();
+    if (duplicateAnalysis) {
+      duplicateAnalysis.duplicateExistingRows.forEach((i) => set.add(i));
+      duplicateAnalysis.duplicateInFileRows.forEach((i) => set.add(i));
+    }
+    return set;
+  }, [duplicateAnalysis]);
+  const previewDuplicateCount = duplicateAnalysis
+    ? duplicateAnalysis.duplicateExistingRows.length + duplicateAnalysis.duplicateInFileRows.length
+    : 0;
+  const previewUniqueCount = previewData ? previewData.length - previewDuplicateCount : 0;
+  const previewDuplicateSamples = useMemo(() => {
+    if (!duplicateAnalysis || !previewData) return [] as string[];
+    const idxs = [
+      ...duplicateAnalysis.duplicateExistingRows,
+      ...duplicateAnalysis.duplicateInFileRows,
+    ].slice(0, 5);
+    return idxs.map((i) => getDedupKey(previewFields, previewData[i]) || '-');
+  }, [duplicateAnalysis, previewData]);
+
   const [copiedCSV, setCopiedCSV] = useState(false);
+  const currentUser = store.getCurrentUser();
+  const importBatches = store.getImportBatches();
+  const schemaHealth = store.getDatabaseHealth();
+  const batchFeatureReady = schemaHealth?.features?.importBatches ?? false;
 
   // Group registers by category
   const bRegisters = registers.filter((r) => r.category === 'B1-B19');
@@ -236,6 +282,7 @@ export const ImportExportModal: React.FC = () => {
     const { rows, issues } = analyzeImportTable(rowsIn, targetFields, targetRegister.code);
     setPreviewData(rows);
     setValidationIssues(issues);
+    setSkipDuplicates(true);
   };
 
   const parseCSVText = async (rawText: string, targetCode: string = selectedRegCode) => {
@@ -358,6 +405,16 @@ export const ImportExportModal: React.FC = () => {
       }
     }
 
+    if (previewDuplicateCount > 0 && !skipDuplicates) {
+      if (
+        !confirm(
+          `PERINGATAN DUPLIKAT:\n${previewDuplicateCount} dari ${previewData.length} baris terdeteksi duplikat (nomor identitas sudah ada di database atau muncul ganda di file).\n\nKarena opsi "Lewati duplikat" tidak dicentang, SEMUA baris termasuk duplikat akan diimpor. Lanjutkan?`
+        )
+      ) {
+        return;
+      }
+    }
+
     const currentUser = store.getCurrentUser();
 
     // Fetch next sequence number for this register to auto-fill no_urut
@@ -397,7 +454,8 @@ export const ImportExportModal: React.FC = () => {
     const res = await store.importRecordsBulk(
       previewRegister.id,
       rowsValues,
-      (done, total) => setImportProgress({ done, total })
+      (done, total) => setImportProgress({ done, total }),
+      { skipDuplicates, fileName: fileName || undefined }
     );
 
     setIsImporting(false);
@@ -415,6 +473,31 @@ export const ImportExportModal: React.FC = () => {
     setPreviewData(null);
     setValidationIssues([]);
     setFileName('');
+  };
+
+  const handleUndoBatch = async (batch: ImportBatch) => {
+    if (undoingBatchId) return;
+    const edited = store.getImportBatchEditedCount(batch.id);
+    const editedWarning =
+      edited > 0
+        ? `\n\nPERHATIAN: ${edited} data dari batch ini sudah diedit manual setelah import. Semua data batch (termasuk yang sudah diedit) akan dihapus dari daftar aktif.`
+        : '';
+    const msg =
+      `Batalkan import ${batch.rowCount} data ke Register ${batch.registerCode || batch.registerId}` +
+      `${batch.fileName ? ` (file: ${batch.fileName})` : ''}?${editedWarning}\n\n` +
+      `Data akan di-soft-delete (hilang dari daftar aktif, masih tersimpan di database). Lanjutkan?`;
+    if (!confirm(msg)) return;
+
+    setUndoingBatchId(batch.id);
+    setBatchMsg(null);
+    const res = await store.undoImportBatch(batch.id);
+    setUndoingBatchId(null);
+    setBatchMsg({ type: res.success ? 'success' : 'error', text: res.message });
+    if (res.success) {
+      alert(`✓ ${res.message}`);
+    } else {
+      alert(`⚠️ ${res.message}`);
+    }
   };
 
   const hasCriticalError = validationIssues.some((i) => i.severity === 'error');
@@ -766,7 +849,13 @@ export const ImportExportModal: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-blue-200/80 pb-3">
               <div className="flex items-center gap-2 text-blue-950 font-bold text-xs font-mono uppercase">
                 <CheckCircle className="h-5 w-5 text-emerald-600" />
-                <span>Preview Data Siap Impor ({previewData.length} Baris Siap Masuk)</span>
+                <span>
+                  Preview Data Siap Impor ({previewData.length} Baris
+                  {previewDuplicateCount > 0 && skipDuplicates
+                    ? ` • ${previewUniqueCount} akan diimpor, ${previewDuplicateCount} duplikat dilewati`
+                    : ' Siap Masuk'}
+                  )
+                </span>
               </div>
               <div className="flex items-center gap-2 font-mono text-xs">
                 <span className="bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold px-2 py-0.5 rounded text-[10px]">
@@ -777,6 +866,55 @@ export const ImportExportModal: React.FC = () => {
                 </span>
               </div>
             </div>
+
+            {/* Duplicate Detection Panel */}
+            {previewIdentityKey ? (
+              previewDuplicateCount > 0 ? (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 font-bold text-amber-950 font-mono">
+                    <ShieldAlert className="h-5 w-5 text-amber-600 shrink-0" />
+                    <span>
+                      DUPLIKAT TERDETEKSI: {previewDuplicateCount} baris (kunci: {previewIdentityKey})
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 font-mono text-[11px] text-amber-900">
+                    <span>• Sudah ada di database: <strong>{duplicateAnalysis?.duplicateExistingRows.length ?? 0}</strong> baris</span>
+                    <span>• Ganda di dalam file: <strong>{duplicateAnalysis?.duplicateInFileRows.length ?? 0}</strong> baris</span>
+                  </div>
+                  {previewDuplicateSamples.length > 0 && (
+                    <p className="text-[11px] font-mono text-amber-800">
+                      Contoh nomor duplikat: {previewDuplicateSamples.join(', ')}
+                    </p>
+                  )}
+                  <label className="flex items-start gap-2 pt-1 cursor-pointer font-sans text-amber-950">
+                    <input
+                      type="checkbox"
+                      checked={skipDuplicates}
+                      onChange={(e) => setSkipDuplicates(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 accent-emerald-600"
+                    />
+                    <span>
+                      <strong>Lewati baris duplikat (disarankan)</strong> — hanya {previewUniqueCount} baris baru yang akan diimpor.
+                      {!skipDuplicates && (
+                        <span className="block text-red-700 font-bold mt-0.5">
+                          Opsi dilepas: semua {previewData.length} baris akan diimpor dan duplikat bisa bertambah.
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 flex items-center gap-2 text-emerald-900 font-mono text-xs">
+                  <CheckCircle className="h-4 w-4 text-emerald-600 shrink-0" />
+                  <span>Tidak ada duplikat terdeteksi (kunci: {previewIdentityKey}) — semua {previewData.length} baris aman diimpor.</span>
+                </div>
+              )
+            ) : (
+              <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 flex items-center gap-2 text-gray-600 font-mono text-xs">
+                <Info className="h-4 w-4 text-gray-500 shrink-0" />
+                <span>Register ini tidak memiliki kolom nomor identitas (No. LP / No. Surat), jadi deteksi duplikat otomatis tidak tersedia.</span>
+              </div>
+            )}
 
             <div className="max-h-60 overflow-x-auto overflow-y-auto rounded-lg border border-blue-200 bg-white p-2">
               <table className="w-full text-left text-xs font-mono border-collapse">
@@ -801,14 +939,24 @@ export const ImportExportModal: React.FC = () => {
                   {previewData.slice(0, 10).map((row, idx) => {
                     const rowNumInCSV = idx + 2;
                     const hasRowIssue = validationIssues.some((issue) => issue.row === rowNumInCSV);
+                    const isDuplicateRow = previewDuplicateIndexes.has(idx);
 
                     return (
                       <tr
                         key={idx}
-                        className={`hover:bg-blue-50/50 ${hasRowIssue ? 'bg-amber-50/60' : ''}`}
+                        className={`hover:bg-blue-50/50 ${
+                          isDuplicateRow
+                            ? 'bg-amber-50/80'
+                            : hasRowIssue
+                              ? 'bg-amber-50/60'
+                              : ''
+                        }`}
                       >
                         <td className="p-2 text-center text-gray-400 border-r border-gray-100 font-bold">
-                          {idx + 1}
+                          <div>{idx + 1}</div>
+                          {isDuplicateRow && (
+                            <div className="text-[8px] font-bold text-amber-700 leading-tight">DUP</div>
+                          )}
                         </td>
                         {previewFields.map((f) => {
                           const val = row[f.fieldKey] || row[f.fieldLabel];
@@ -882,6 +1030,109 @@ export const ImportExportModal: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Riwayat Import & Undo */}
+      <div className="bg-white rounded-xl border border-gray-200 p-6 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+          <div className="flex items-center gap-2 text-[#1a1c1e] font-bold text-xs uppercase tracking-wider font-mono">
+            <History className="h-4 w-4 text-blue-600" />
+            <span>RIWAYAT IMPORT &amp; UNDO</span>
+          </div>
+          <span className="text-[10px] font-mono font-bold bg-slate-100 text-slate-600 border border-slate-200 px-2 py-0.5 rounded">
+            {importBatches.length} Batch Tercatat
+          </span>
+        </div>
+
+        {!batchFeatureReady ? (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 font-medium flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              Fitur riwayat import &amp; undo belum aktif di database. Jalankan <strong>SQL skema terbaru</strong> (menu Database &amp; SQL) di Supabase SQL Editor, lalu muat ulang halaman.
+            </span>
+          </div>
+        ) : importBatches.length === 0 ? (
+          <p className="text-xs text-gray-500 font-mono">
+            Belum ada riwayat import. Setiap import yang dilakukan setelah fitur ini aktif akan tercatat di sini dan bisa dibatalkan.
+          </p>
+        ) : (
+          <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+            {importBatches.map((batch) => {
+              const isActive = batch.status !== 'UNDONE';
+              const editedCount = store.getImportBatchEditedCount(batch.id);
+              const when = batch.createdAt
+                ? new Date(batch.createdAt).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })
+                : '-';
+              return (
+                <div
+                  key={batch.id}
+                  className={`rounded-lg border p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                    isActive ? 'border-gray-200 bg-gray-50/60' : 'border-gray-200 bg-white opacity-70'
+                  }`}
+                >
+                  <div className="space-y-0.5 text-xs">
+                    <div className="flex flex-wrap items-center gap-2 font-mono">
+                      <span className="font-bold text-gray-900">
+                        {batch.registerCode || batch.registerId}
+                      </span>
+                      <span className="text-gray-500">{when}</span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                          isActive
+                            ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                            : 'bg-red-100 text-red-800 border-red-300'
+                        }`}
+                      >
+                        {isActive ? 'AKTIF' : 'DIBATALKAN'}
+                      </span>
+                      {isActive && editedCount > 0 && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-amber-100 text-amber-800 border-amber-300">
+                          {editedCount} data sudah diedit
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-gray-600 font-mono">
+                      <strong>{batch.rowCount}</strong> data diimpor
+                      {batch.skippedCount > 0 ? ` • ${batch.skippedCount} duplikat dilewati` : ''}
+                      {batch.fileName ? ` • file: ${batch.fileName}` : ''}
+                    </div>
+                    <div className="text-[10px] text-gray-400 font-mono">
+                      Batch: {batch.id} • Oleh: {batch.importedBy || '-'}
+                      {!isActive && batch.undoneBy
+                        ? ` • Dibatalkan oleh ${batch.undoneBy}`
+                        : ''}
+                    </div>
+                  </div>
+
+                  {isActive && currentUser?.role === 'ADMIN' && (
+                    <button
+                      onClick={() => handleUndoBatch(batch)}
+                      disabled={!!undoingBatchId}
+                      className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-lg border border-red-300 bg-white hover:bg-red-50 px-3 py-2 text-[11px] font-bold text-red-700 transition disabled:opacity-50 disabled:cursor-not-allowed font-mono"
+                    >
+                      <Undo2 className="h-3.5 w-3.5" />
+                      <span>
+                        {undoingBatchId === batch.id ? 'MEMBATALKAN...' : 'BATALKAN IMPORT'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {batchMsg && (
+          <div
+            className={`p-3 rounded-lg text-xs font-bold leading-relaxed border ${
+              batchMsg.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            {batchMsg.text}
+          </div>
+        )}
+      </div>
 
       {/* Save Preset To Source Code for Publish */}
       <div className="bg-gradient-to-r from-blue-900 to-slate-900 rounded-xl border border-blue-800 p-6 shadow-md text-white space-y-3">

@@ -59,7 +59,24 @@ export interface RecordItem {
   refRegisterCode?: string; // Direct reference register code (e.g., 'B1', 'B2')
   refRecordId?: string;     // Direct reference parent record ID
   refKeyValue?: string;     // Direct reference key value (e.g., 'LP/001/I/2026')
+  dedupKey?: string | null; // Kunci nomor identitas untuk cegah duplikat
+  importBatchId?: string | null; // ID batch impor massal (untuk undo)
   _synced?: boolean;        // Track if record is synchronized with Supabase
+}
+
+export interface ImportBatch {
+  id: string;
+  registerId: string;
+  registerCode?: string;
+  fileName?: string;
+  rowCount: number;
+  skippedCount: number;
+  importedBy?: string;
+  importedById?: string;
+  createdAt: string;
+  status: 'ACTIVE' | 'UNDONE' | string;
+  undoneBy?: string;
+  undoneAt?: string | null;
 }
 
 export interface RekapColumnConfig {

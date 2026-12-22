@@ -7,9 +7,11 @@ import {
   Role,
   User,
   SearchResult,
+  ImportBatch,
 } from '../types';
 import { INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
 import { formatSequenceNumber } from '../utils/sequence';
+import { analyzeDuplicateRows, getDedupKey, getIdentityFieldKey } from '../utils/dedup';
 import * as db from '../lib/supabase';
 import {
   importLegacySnapshotToSupabase,
@@ -142,6 +144,7 @@ interface StoreState {
   records: RecordItem[];
   rekap: RekapColumnConfig[];
   audit: AuditLog[];
+  importBatches: ImportBatch[];
 }
 
 const emptyState = (): StoreState => ({
@@ -151,6 +154,7 @@ const emptyState = (): StoreState => ({
   records: [],
   rekap: [],
   audit: [],
+  importBatches: [],
 });
 
 const randomToken = (): string => {
@@ -799,6 +803,12 @@ class DataStore {
     const refRecordId = values._refRecordId || '';
     const refKeyValue = values._refKeyValue || '';
 
+    const regFields = this.getFieldsByRegisterId(registerId);
+    const candidateKey = getDedupKey(regFields, values);
+    const duplicateKeyExists =
+      candidateKey !== null &&
+      activeRegRecords.some((r) => getDedupKey(regFields, r.values) === candidateKey);
+
     const newRecord: RecordItem = {
       id: `rec_${registerId.toLowerCase()}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       registerId,
@@ -817,6 +827,7 @@ class DataStore {
       refRegisterCode: refRegisterCode || undefined,
       refRecordId: refRecordId || undefined,
       refKeyValue: refKeyValue || undefined,
+      dedupKey: candidateKey && !duplicateKeyExists ? candidateKey : null,
       _synced: true,
     };
 
@@ -845,10 +856,11 @@ class DataStore {
   async importRecordsBulk(
     registerId: string,
     rowsValues: Record<string, any>[],
-    onProgress?: (done: number, total: number) => void
-  ): Promise<{ success: boolean; count: number; message: string }> {
+    onProgress?: (done: number, total: number) => void,
+    options?: { skipDuplicates?: boolean; fileName?: string }
+  ): Promise<{ success: boolean; count: number; skipped: number; batchId?: string; message: string }> {
     if (rowsValues.length === 0) {
-      return { success: true, count: 0, message: 'Tidak ada baris untuk diimpor.' };
+      return { success: true, count: 0, skipped: 0, message: 'Tidak ada baris untuk diimpor.' };
     }
 
     const user = this.getCurrentUser();
@@ -856,11 +868,53 @@ class DataStore {
     const now = new Date().toISOString();
     const stamp = Date.now();
     const reg = this.getRegisters().find((r) => r.id === registerId) || this.getRegisterByCode(registerId);
+    const regFields = this.getFieldsByRegisterId(registerId);
+    const identityFieldKey = getIdentityFieldKey(regFields);
+    const existingActive = this.state.records.filter(
+      (r) => r.registerId === registerId && !r.deletedAt
+    );
 
-    const newRecords: RecordItem[] = rowsValues.map((values, idx) => {
+    const analysis = analyzeDuplicateRows(regFields, existingActive, rowsValues);
+    const duplicateIndexes = new Set<number>([
+      ...analysis.duplicateExistingRows,
+      ...analysis.duplicateInFileRows,
+    ]);
+    const skipDuplicates = options?.skipDuplicates !== false;
+    const rowsToInsert = skipDuplicates
+      ? rowsValues.filter((_, idx) => !duplicateIndexes.has(idx))
+      : rowsValues;
+    const skipped = rowsValues.length - rowsToInsert.length;
+
+    if (rowsToInsert.length === 0) {
+      return {
+        success: true,
+        count: 0,
+        skipped,
+        message: `Semua ${skipped} baris dilewati karena duplikat (nomor identitas sudah ada atau muncul ganda di file).`,
+      };
+    }
+
+    const batchId = `imp_${stamp}_${Math.random().toString(36).substring(2, 6)}`;
+
+    // Kunci dedup hanya dipasang untuk baris yang benar-benar unik; bila user
+    // memaksa impor duplikat, kuncinya dikosongkan agar tidak melanggar unique index.
+    const existingKeys = new Set<string>();
+    existingActive.forEach((r) => {
+      const k = getDedupKey(regFields, r.values);
+      if (k) existingKeys.add(k);
+    });
+    const seenKeptKeys = new Set<string>();
+
+    const newRecords: RecordItem[] = rowsToInsert.map((values, idx) => {
       const refRegisterCode = values._refRegisterCode || '';
       const refRecordId = values._refRecordId || '';
       const refKeyValue = values._refKeyValue || '';
+      const candidateKey = getDedupKey(regFields, values);
+      let storedDedupKey: string | null = null;
+      if (candidateKey && !existingKeys.has(candidateKey) && !seenKeptKeys.has(candidateKey)) {
+        storedDedupKey = candidateKey;
+        seenKeptKeys.add(candidateKey);
+      }
       return {
         id: `rec_${registerId.toLowerCase()}_${stamp}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
         registerId,
@@ -877,6 +931,8 @@ class DataStore {
         refRegisterCode: refRegisterCode || undefined,
         refRecordId: refRecordId || undefined,
         refKeyValue: refKeyValue || undefined,
+        dedupKey: storedDedupKey,
+        importBatchId: batchId,
         _synced: true,
       } as RecordItem;
     });
@@ -891,22 +947,158 @@ class DataStore {
       return {
         success: false,
         count: 0,
+        skipped: 0,
         message: 'Sebagian/semua data gagal disimpan ke database. Data yang sudah tampil akan dimuat ulang dari database.',
       };
     }
 
+    const features = db.getSchemaFeatures();
+    if (features.importBatches) {
+      const batch: ImportBatch = {
+        id: batchId,
+        registerId,
+        registerCode: reg?.code || registerId,
+        fileName: options?.fileName || undefined,
+        rowCount: newRecords.length,
+        skippedCount: skipped,
+        importedBy: userName,
+        importedById: user?.id,
+        createdAt: now,
+        status: 'ACTIVE',
+        undoneAt: null,
+      };
+      const batchOk = await db.insertImportBatchToSupabase(batch);
+      if (batchOk) {
+        this.state.importBatches = [batch, ...this.state.importBatches];
+      } else {
+        // Record tetap tersimpan; beri tahu bahwa undo tidak tercatat.
+        console.warn('Gagal mencatat riwayat import batch.');
+      }
+    }
+
+    const dupNote =
+      skipped > 0 ? ` (${skipped} baris duplikat dilewati)` : '';
+    const idNote = identityFieldKey ? ` Kunci duplikat: ${identityFieldKey}.` : '';
     this.addAuditLog(
       'IMPORT',
       reg?.code || registerId,
       undefined,
-      `Impor ${newRecords.length} data ke ${reg?.code || registerId} (${reg?.name || registerId})`
+      `Impor ${newRecords.length} data ke ${reg?.code || registerId} (${reg?.name || registerId})${dupNote}.${idNote}`
     );
     // Sinkronkan ulang dari database agar status akhir sama persis dengan pusat data.
     await this.hydrate();
     return {
       success: true,
       count: newRecords.length,
-      message: `Berhasil mengimpor ${newRecords.length} data ke Register ${reg?.code || registerId} (${reg?.name || registerId}).`,
+      skipped,
+      batchId,
+      message: `Berhasil mengimpor ${newRecords.length} data ke Register ${reg?.code || registerId} (${reg?.name || registerId}).${dupNote}`,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Riwayat impor & undo
+  // -------------------------------------------------------------------------
+  getImportBatches(): ImportBatch[] {
+    return [...this.state.importBatches].sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }
+
+  getImportBatchEditedCount(batchId: string): number {
+    return this.state.records.filter((r) => {
+      if (r.importBatchId !== batchId || r.deletedAt) return false;
+      return (
+        new Date(r.updatedAt).getTime() - new Date(r.createdAt).getTime() > 60_000
+      );
+    }).length;
+  }
+
+  /** Batalkan (soft-delete) seluruh record hasil satu batch impor. */
+  async undoImportBatch(batchId: string): Promise<{ success: boolean; count: number; message: string }> {
+    const user = this.getCurrentUser();
+    if (!user || String(user.role).toUpperCase() !== 'ADMIN') {
+      return { success: false, count: 0, message: 'Hanya ADMIN yang dapat membatalkan import.' };
+    }
+
+    const batch = this.state.importBatches.find((b) => b.id === batchId);
+    if (!batch) {
+      return { success: false, count: 0, message: 'Batch impor tidak ditemukan. Muat ulang data lalu coba lagi.' };
+    }
+    if (batch.status === 'UNDONE') {
+      return { success: false, count: 0, message: 'Import ini sudah pernah dibatalkan.' };
+    }
+    if (!db.getSchemaFeatures().importBatches) {
+      return {
+        success: false,
+        count: 0,
+        message: 'Fitur undo belum aktif: jalankan SQL skema terbaru di Supabase SQL Editor.',
+      };
+    }
+
+    const now = new Date().toISOString();
+    const targets = this.state.records.filter(
+      (r) => r.importBatchId === batchId && !r.deletedAt
+    );
+    if (targets.length === 0) {
+      const markedOk = await db.markImportBatchUndoneInSupabase(batchId, user.name);
+      if (markedOk) {
+        this.state.importBatches = this.state.importBatches.map((b) =>
+          b.id === batchId ? { ...b, status: 'UNDONE', undoneBy: user.name, undoneAt: now } : b
+        );
+        notifyListeners();
+      }
+      return {
+        success: markedOk,
+        count: 0,
+        message: markedOk
+          ? 'Tidak ada data aktif dari batch ini; status batch ditandai dibatalkan.'
+          : 'Gagal menandai batch dibatalkan di database.',
+      };
+    }
+
+    const targetIds = new Set(targets.map((r) => r.id));
+    const deletedRecords: RecordItem[] = targets.map((r) => ({
+      ...r,
+      deletedAt: now,
+      updatedAt: now,
+      updatedBy: user.name,
+      _synced: true,
+    }));
+
+    this.state.records = this.state.records.filter((r) => !targetIds.has(r.id));
+    notifyListeners();
+
+    const ok = await db.upsertRecordsToSupabase(deletedRecords);
+    if (!ok) {
+      this.failAndReload('Gagal membatalkan data impor di database.');
+      return {
+        success: false,
+        count: 0,
+        message: 'Gagal membatalkan import di database. Data dimuat ulang dari pusat data.',
+      };
+    }
+
+    const markedOk = await db.markImportBatchUndoneInSupabase(batchId, user.name);
+    this.state.importBatches = this.state.importBatches.map((b) =>
+      b.id === batchId
+        ? { ...b, status: 'UNDONE', undoneBy: user.name, undoneAt: now }
+        : b
+    );
+
+    this.addAuditLog(
+      'DELETE',
+      batch.registerCode || batch.registerId,
+      batchId,
+      `Membatalkan import ${targets.length} data (batch ${batchId}, file ${batch.fileName || '-'}) pada ${batch.registerCode || batch.registerId}`
+    );
+    await this.hydrate();
+    return {
+      success: markedOk,
+      count: targets.length,
+      message: markedOk
+        ? `Import dibatalkan: ${targets.length} data dihapus dari daftar aktif.`
+        : `Data berhasil dihapus, tetapi status batch gagal ditandai di database.`,
     };
   }
 
@@ -933,6 +1125,18 @@ class DataStore {
     const refKeyValue =
       values._refKeyValue ?? oldRec.refKeyValue ?? oldRec.values._refKeyValue ?? '';
 
+    const regFields = this.getFieldsByRegisterId(oldRec.registerId);
+    const newDedupKey = getDedupKey(regFields, { ...oldRec.values, ...values });
+    const dedupConflict =
+      newDedupKey !== null &&
+      this.state.records.some(
+        (r) =>
+          r.id !== recordId &&
+          r.registerId === oldRec.registerId &&
+          !r.deletedAt &&
+          getDedupKey(regFields, r.values) === newDedupKey
+      );
+
     const updatedRecord: RecordItem = {
       ...oldRec,
       values: {
@@ -944,6 +1148,7 @@ class DataStore {
         _refRecordId: refRecordId,
         _refKeyValue: refKeyValue,
       },
+      dedupKey: newDedupKey && !dedupConflict ? newDedupKey : null,
       updatedBy: userName,
       updatedAt: now,
       refRegisterCode: refRegisterCode || undefined,
@@ -1398,12 +1603,13 @@ class DataStore {
       return;
     }
 
-    const [fields, users, rekap, records, logs] = await Promise.all([
+    const [fields, users, rekap, records, logs, batches] = await Promise.all([
       db.fetchFieldsFromSupabase(),
       db.fetchUsersFromSupabase(),
       health.tables.rekap_configs ? db.fetchRekapConfigsFromSupabase() : Promise.resolve(null),
       db.fetchRecordsFromSupabase(),
       db.fetchAuditLogsFromSupabase(500),
+      health.tables.import_batches ? db.fetchImportBatchesFromSupabase(200) : Promise.resolve(null),
     ]);
 
     this.state = {
@@ -1413,6 +1619,7 @@ class DataStore {
       rekap: rekap ?? INITIAL_REKAP_CONFIGS,
       records: (records ?? []).filter((r) => !r.deletedAt),
       audit: logs ?? [],
+      importBatches: batches ?? [],
     };
 
     const latest = this.state.records.reduce(

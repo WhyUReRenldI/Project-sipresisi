@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { RecordItem, AuditLog, User, Register, RegisterField, RekapColumnConfig } from '../types';
+import { RecordItem, AuditLog, User, Register, RegisterField, RekapColumnConfig, ImportBatch } from '../types';
 import { SUPABASE_SQL_SCHEMA as schemaSql, SUPABASE_SQL_SEED as seedSql } from './sqlText';
 
 // ---------------------------------------------------------------------------
@@ -104,6 +104,7 @@ export const SUPABASE_TABLES = [
   'records',
   'audit_logs',
   'rekap_configs',
+  'import_batches',
 ] as const;
 
 export type SupabaseTable = (typeof SUPABASE_TABLES)[number];
@@ -116,6 +117,11 @@ export interface DatabaseHealth {
   missing: SupabaseTable[];
   counts: Record<string, number>;
   authReady: boolean;
+  /** Fitur skema yang butuh migrasi SQL tambahan (mundur-kompatibel). */
+  features: {
+    dedupColumns: boolean;
+    importBatches: boolean;
+  };
   error?: string;
   checkedAt: string;
 }
@@ -127,7 +133,15 @@ const emptyStatus = (): TableStatus => ({
   records: false,
   audit_logs: false,
   rekap_configs: false,
+  import_batches: false,
 });
+
+let dedupColumnsSupported = false;
+let importBatchesSupported = false;
+
+export function getSchemaFeatures(): { dedupColumns: boolean; importBatches: boolean } {
+  return { dedupColumns: dedupColumnsSupported, importBatches: importBatchesSupported };
+}
 
 const errorText = (err: any): string =>
   String(err?.message || err?.details || err?.hint || err || 'Unknown error');
@@ -164,6 +178,7 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     missing: [...SUPABASE_TABLES],
     counts: {},
     authReady: false,
+    features: { dedupColumns: false, importBatches: false },
     checkedAt: new Date().toISOString(),
   };
   if (!client) return { ...base, error: 'Kredensial Supabase belum diatur.' };
@@ -175,12 +190,19 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
       SUPABASE_TABLES.forEach((t) => {
         tables[t] = Boolean((data as any)[t]);
       });
+      const features = {
+        dedupColumns: Boolean((data as any).dedup_columns),
+        importBatches: Boolean((data as any).import_batches),
+      };
+      dedupColumnsSupported = features.dedupColumns;
+      importBatchesSupported = features.importBatches;
       const health: DatabaseHealth = {
         ...base,
         reachable: true,
         tables,
         missing: SUPABASE_TABLES.filter((t) => !tables[t]),
         authReady: Boolean((data as any).auth_rpc),
+        features,
       };
       if (health.missing.length === 0) health.counts = (await fetchTableCounts()) || {};
       return health;
@@ -208,11 +230,20 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     }
   }
 
+  const probeDedup = await client.from('records').select('dedup_key').range(0, 0);
+  const features = {
+    dedupColumns: !probeDedup.error,
+    importBatches: tables.import_batches,
+  };
+  dedupColumnsSupported = features.dedupColumns;
+  importBatchesSupported = features.importBatches;
+
   const health: DatabaseHealth = {
     ...base,
     reachable,
     tables,
     missing: SUPABASE_TABLES.filter((t) => !tables[t]),
+    features,
     error: lastError || undefined,
   };
   if (health.missing.length === 0) health.counts = (await fetchTableCounts()) || {};
@@ -575,24 +606,32 @@ export async function deleteRekapConfigFromSupabase(configId: string): Promise<b
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------
-const RECORD_COLUMNS =
-  'id,register_id,values,created_by,created_at,updated_by,updated_at,deleted_at,ref_register_code,ref_record_id,ref_key_value';
+// select('*') agar tetap jalan sebelum/sesudah kolom baru (dedup_key,
+// import_batch_id) ditambahkan lewat migrasi SQL.
+const RECORD_COLUMNS = '*';
 
-const recordToRow = (record: RecordItem) => ({
-  id: record.id,
-  register_id: record.registerId,
-  values: record.values ?? {},
-  created_by: record.createdBy ?? null,
-  created_at: record.createdAt || new Date().toISOString(),
-  updated_by: record.updatedBy ?? null,
-  // updated_at TIDAK dikirim: database memakai jam server (DEFAULT now() saat
-  // insert, trigger saat update). Ini menjaga polling "berubah sejak kapan"
-  // tetap benar walau jam perangkat pengguna tidak akurat.
-  deleted_at: record.deletedAt || null,
-  ref_register_code: record.refRegisterCode ?? null,
-  ref_record_id: record.refRecordId ?? null,
-  ref_key_value: record.refKeyValue ?? null,
-});
+const recordToRow = (record: RecordItem) => {
+  const row: Record<string, any> = {
+    id: record.id,
+    register_id: record.registerId,
+    values: record.values ?? {},
+    created_by: record.createdBy ?? null,
+    created_at: record.createdAt || new Date().toISOString(),
+    updated_by: record.updatedBy ?? null,
+    // updated_at TIDAK dikirim: database memakai jam server (DEFAULT now() saat
+    // insert, trigger saat update). Ini menjaga polling "berubah sejak kapan"
+    // tetap benar walau jam perangkat pengguna tidak akurat.
+    deleted_at: record.deletedAt || null,
+    ref_register_code: record.refRegisterCode ?? null,
+    ref_record_id: record.refRecordId ?? null,
+    ref_key_value: record.refKeyValue ?? null,
+  };
+  if (dedupColumnsSupported) {
+    row.dedup_key = record.dedupKey ?? null;
+    row.import_batch_id = record.importBatchId ?? null;
+  }
+  return row;
+};
 
 export async function upsertRecordToSupabase(record: RecordItem): Promise<boolean> {
   const client = getSupabaseClient();
@@ -641,6 +680,80 @@ export async function deleteRecordFromSupabase(recordId: string): Promise<boolea
   return !error;
 }
 
+// ---------------------------------------------------------------------------
+// Import batches (riwayat impor massal -> undo)
+// ---------------------------------------------------------------------------
+const mapImportBatch = (item: any): ImportBatch => ({
+  id: item.id,
+  registerId: item.register_id,
+  registerCode: item.register_code || undefined,
+  fileName: item.file_name || undefined,
+  rowCount: Number(item.row_count) || 0,
+  skippedCount: Number(item.skipped_count) || 0,
+  importedBy: item.imported_by || undefined,
+  importedById: item.imported_by_id || undefined,
+  createdAt: item.created_at,
+  status: item.status || 'ACTIVE',
+  undoneBy: item.undone_by || undefined,
+  undoneAt: item.undone_at || null,
+});
+
+export async function fetchImportBatchesFromSupabase(limit = 100): Promise<ImportBatch[] | null> {
+  if (!importBatchesSupported) return null;
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('import_batches')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(limit);
+  if (error) {
+    if (!isMissingTableError(error)) console.warn('Supabase fetch import_batches:', errorText(error));
+    return null;
+  }
+  return (data || []).map(mapImportBatch);
+}
+
+export async function insertImportBatchToSupabase(batch: ImportBatch): Promise<boolean> {
+  if (!importBatchesSupported) return false;
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.from('import_batches').upsert(
+    {
+      id: batch.id,
+      register_id: batch.registerId,
+      register_code: batch.registerCode ?? null,
+      file_name: batch.fileName ?? null,
+      row_count: batch.rowCount,
+      skipped_count: batch.skippedCount,
+      imported_by: batch.importedBy ?? null,
+      imported_by_id: batch.importedById ?? null,
+      created_at: batch.createdAt,
+      status: batch.status || 'ACTIVE',
+      undone_by: batch.undoneBy ?? null,
+      undone_at: batch.undoneAt ?? null,
+    },
+    { onConflict: 'id' }
+  );
+  if (error) console.warn('Supabase insert import_batch:', errorText(error));
+  return !error;
+}
+
+export async function markImportBatchUndoneInSupabase(
+  batchId: string,
+  undoneBy: string
+): Promise<boolean> {
+  if (!importBatchesSupported) return false;
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client
+    .from('import_batches')
+    .update({ status: 'UNDONE', undone_by: undoneBy, undone_at: new Date().toISOString() })
+    .eq('id', batchId);
+  if (error) console.warn('Supabase undo import_batch:', errorText(error));
+  return !error;
+}
+
 const mapRecord = (item: any): RecordItem => ({
   id: item.id,
   registerId: item.register_id,
@@ -653,6 +766,8 @@ const mapRecord = (item: any): RecordItem => ({
   refRegisterCode: item.ref_register_code || undefined,
   refRecordId: item.ref_record_id || undefined,
   refKeyValue: item.ref_key_value || undefined,
+  dedupKey: item.dedup_key || null,
+  importBatchId: item.import_batch_id || null,
   _synced: true,
 });
 
@@ -778,7 +893,7 @@ export function subscribeSupabaseRealtime(onChange: (table: SupabaseTable) => vo
   if (!client) return () => {};
 
   let channel = client.channel('sipresisi-db-changes');
-  SUPABASE_TABLES.forEach((table) => {
+  SUPABASE_TABLES.filter((table) => table !== 'import_batches' || importBatchesSupported).forEach((table) => {
     channel = channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table },

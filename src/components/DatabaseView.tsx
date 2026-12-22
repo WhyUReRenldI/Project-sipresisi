@@ -34,6 +34,7 @@ const TABLE_LABEL: Record<SupabaseTable, string> = {
   records: 'Data entri',
   audit_logs: 'Audit log',
   rekap_configs: 'Kolom rekap',
+  import_batches: 'Riwayat import',
 };
 
 type SqlTab = 'all' | 'schema' | 'seed';
