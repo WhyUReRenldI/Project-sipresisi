@@ -137,6 +137,25 @@ export interface SyncState {
   lastError: string | null;
 }
 
+export type RecordsSortMode = 'seq_asc' | 'seq_desc' | 'date_desc' | 'date_asc';
+
+export interface RecordsPageQuery {
+  registerId: string;
+  search?: string;
+  startDate?: string;
+  endDate?: string;
+  sortMode?: RecordsSortMode;
+  /** 1-based */
+  page: number;
+  pageSize: number;
+}
+
+export interface RecordsPageResult {
+  rows: RecordItem[];
+  total: number;
+  source: 'server' | 'local';
+}
+
 interface StoreState {
   users: User[];
   registers: Register[];
@@ -184,6 +203,17 @@ class DataStore {
   private lastFullRefreshAt = 0;
   private health: db.DatabaseHealth | null = null;
   private legacySnapshot: LegacySnapshot | null = null;
+  // Cache records bersifat lazy: saat awal hanya katalog (register/fields/
+  // users/rekap) yang dimuat. Daftar record diambil per register atau per
+  // halaman lewat RPC app_records_page, jadi browser tidak menarik ribuan
+  // baris saat boot.
+  private loadedRegisterIds = new Set<string>();
+  private registerLoadPromises = new Map<string, Promise<void>>();
+  private allRecordsLoaded = false;
+  private allRecordsPromise: Promise<void> | null = null;
+  private registerCounts: Record<string, number> = {};
+  /** Naik setiap cache records berubah; dipakai UI untuk memuat ulang halaman. */
+  private recordsVersion = 0;
   private sync: SyncState = {
     configured: db.isSupabaseConfigured(),
     online: false,
@@ -725,6 +755,196 @@ class DataStore {
       });
   }
 
+  /** Apakah seluruh record (semua register) sudah ada di cache memori. */
+  areAllRecordsLoaded(): boolean {
+    return this.allRecordsLoaded;
+  }
+
+  getRecordsVersion(): number {
+    return this.recordsVersion;
+  }
+
+  private bumpRecordsVersion(): void {
+    this.recordsVersion += 1;
+  }
+
+  /** Apakah record satu register sudah ada di cache memori. */
+  isRegisterRecordsLoaded(registerId: string): boolean {
+    return this.allRecordsLoaded || this.loadedRegisterIds.has(registerId);
+  }
+
+  /**
+   * Jumlah record aktif per register tanpa memuat barisnya: memakai cache bila
+   * register sudah dimuat, selain itu angka dari view v_register_stats.
+   */
+  getRegisterRecordCount(registerIdOrCode: string): number {
+    if (this.isRegisterRecordsLoaded(registerIdOrCode)) {
+      return this.state.records.filter(
+        (r) => r.registerId === registerIdOrCode && !r.deletedAt
+      ).length;
+    }
+    return this.registerCounts[registerIdOrCode] ?? 0;
+  }
+
+  private applyViewCounts(counts: Record<string, number> | null): void {
+    if (!counts) return;
+    const next: Record<string, number> = { ...this.registerCounts };
+    this.state.registers.forEach((r) => {
+      if (counts[r.code] !== undefined) {
+        next[r.id] = counts[r.code];
+        next[r.code] = counts[r.code];
+      }
+    });
+    this.registerCounts = next;
+  }
+
+  private recomputeRegisterCounts(): void {
+    const counts: Record<string, number> = {};
+    this.state.registers.forEach((r) => {
+      counts[r.id] = 0;
+      counts[r.code] = 0;
+    });
+    this.state.records.forEach((r) => {
+      if (r.deletedAt) return;
+      counts[r.registerId] = (counts[r.registerId] || 0) + 1;
+    });
+    this.state.registers.forEach((r) => {
+      if (r.code !== r.id) counts[r.code] = counts[r.id] || 0;
+    });
+    this.registerCounts = counts;
+  }
+
+  /** Muat semua record satu register ke cache (untuk edit/relasi/dedup). */
+  async ensureRegisterRecords(registerId: string): Promise<void> {
+    if (this.isRegisterRecordsLoaded(registerId)) return;
+    const inflight = this.registerLoadPromises.get(registerId);
+    if (inflight) return inflight;
+
+    const task = (async () => {
+      const fetched = await db.fetchRecordsByRegisterFromSupabase(registerId);
+      if (fetched === null) return;
+      const active = fetched.filter((r) => !r.deletedAt);
+      const others = this.state.records.filter((r) => r.registerId !== registerId);
+      this.state.records = [...others, ...active];
+      this.loadedRegisterIds.add(registerId);
+      this.registerCounts[registerId] = active.length;
+      this.bumpRecordsVersion();
+      this.sync.lastSyncAt = new Date().toISOString();
+      notifyListeners();
+    })().finally(() => {
+      this.registerLoadPromises.delete(registerId);
+    });
+
+    this.registerLoadPromises.set(registerId, task);
+    return task;
+  }
+
+  /** Muat semua record semua register (dipakai Rekap, Global Search, Import/Export). */
+  async ensureAllRecords(): Promise<void> {
+    if (this.allRecordsLoaded) return;
+    if (this.allRecordsPromise) return this.allRecordsPromise;
+
+    this.allRecordsPromise = (async () => {
+      const fetched = await db.fetchRecordsFromSupabase();
+      if (fetched === null) return;
+      this.state.records = fetched.filter((r) => !r.deletedAt);
+      this.allRecordsLoaded = true;
+      this.loadedRegisterIds = new Set(
+        this.state.registers.flatMap((r) => [r.id, r.code])
+      );
+      this.recomputeRegisterCounts();
+      this.bumpRecordsVersion();
+      this.sync.lastSyncAt = new Date().toISOString();
+      notifyListeners();
+    })().finally(() => {
+      this.allRecordsPromise = null;
+    });
+
+    return this.allRecordsPromise;
+  }
+
+  /**
+   * Query satu halaman records untuk RegisterView: di database lewat RPC
+   * app_records_page bila tersedia; bila skema belum punya RPC tersebut,
+   * fallback memuat satu register lalu memfilter di klien.
+   */
+  async queryRecordsPage(q: RecordsPageQuery): Promise<RecordsPageResult> {
+    const pageSize = Math.max(1, q.pageSize || 10);
+    const page = Math.max(1, q.page || 1);
+    const offset = (page - 1) * pageSize;
+
+    if (db.isSupabaseConfigured() && db.getSchemaFeatures().recordsPage) {
+      const server = await db.fetchRecordsPageFromSupabase({
+        registerId: q.registerId,
+        search: q.search,
+        dateFrom: q.startDate,
+        dateTo: q.endDate,
+        sort: q.sortMode || 'seq_asc',
+        limit: pageSize,
+        offset,
+      });
+      if (server) {
+        return { rows: server.rows, total: server.total, source: 'server' };
+      }
+    }
+
+    await this.ensureRegisterRecords(q.registerId);
+    const local = this.filterAndSortRecords(q.registerId, q);
+    return {
+      rows: local.slice(offset, offset + pageSize),
+      total: local.length,
+      source: 'local',
+    };
+  }
+
+  /** Filter + urut records di memori (fallback bila RPC belum terpasang). */
+  private filterAndSortRecords(registerId: string, q: RecordsPageQuery): RecordItem[] {
+    const records = this.getRecords(registerId);
+    const search = (q.search || '').trim().toLowerCase();
+
+    const filtered = records.filter((rec) => {
+      if (q.startDate || q.endDate) {
+        let recDateStr = '';
+        if (rec.values?.tanggal) {
+          recDateStr = String(rec.values.tanggal);
+        } else {
+          const foundVal = Object.values(rec.values || {}).find(
+            (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)
+          );
+          if (foundVal) recDateStr = String(foundVal);
+          else if (rec.createdAt) recDateStr = rec.createdAt.substring(0, 10);
+        }
+
+        if (recDateStr) {
+          const dateOnly = recDateStr.substring(0, 10);
+          if (q.startDate && dateOnly < q.startDate) return false;
+          if (q.endDate && dateOnly > q.endDate) return false;
+        } else {
+          return false;
+        }
+      }
+
+      if (!search) return true;
+      return Object.values(rec.values).some((val) =>
+        String(val ?? '').toLowerCase().includes(search)
+      );
+    });
+
+    const sortMode = q.sortMode || 'seq_asc';
+    return [...filtered].sort((a, b) => {
+      if (sortMode === 'seq_asc' || sortMode === 'seq_desc') {
+        const seqA =
+          Number(a.values?._sequence_number) || parseInt(String(a.values?.no_urut || '0'), 10) || 0;
+        const seqB =
+          Number(b.values?._sequence_number) || parseInt(String(b.values?.no_urut || '0'), 10) || 0;
+        return sortMode === 'seq_asc' ? seqA - seqB : seqB - seqA;
+      }
+      const dateA = new Date(a.values?.tanggal || a.createdAt).getTime();
+      const dateB = new Date(b.values?.tanggal || b.createdAt).getTime();
+      return sortMode === 'date_desc' ? dateB - dateA : dateA - dateB;
+    });
+  }
+
   getRecordById(recordId: string): RecordItem | undefined {
     return this.state.records.find((r) => r.id === recordId && !r.deletedAt);
   }
@@ -832,6 +1052,8 @@ class DataStore {
     };
 
     this.state.records = [newRecord, ...this.state.records];
+    this.registerCounts[registerId] = (this.registerCounts[registerId] || 0) + 1;
+    this.bumpRecordsVersion();
     void db.upsertRecordToSupabase(newRecord).then((ok) => {
       if (!ok) this.failAndReload('Gagal menyimpan data ke database.');
     });
@@ -939,6 +1161,7 @@ class DataStore {
 
     // Tampilkan optimistis di UI, lalu kirim batch ke database dan tunggu hasil.
     this.state.records = [...newRecords, ...this.state.records];
+    this.bumpRecordsVersion();
     notifyListeners();
 
     const ok = await db.upsertRecordsToSupabase(newRecords, onProgress);
@@ -1067,6 +1290,7 @@ class DataStore {
     }));
 
     this.state.records = this.state.records.filter((r) => !targetIds.has(r.id));
+    this.bumpRecordsVersion();
     notifyListeners();
 
     const ok = await db.upsertRecordsToSupabase(deletedRecords);
@@ -1158,6 +1382,7 @@ class DataStore {
     };
 
     this.state.records = this.state.records.map((r, i) => (i === idx ? updatedRecord : r));
+    this.bumpRecordsVersion();
     void db.upsertRecordToSupabase(updatedRecord).then((ok) => {
       if (!ok) this.failAndReload('Gagal menyimpan perubahan ke database.');
     });
@@ -1173,10 +1398,10 @@ class DataStore {
     return updatedRecord;
   }
 
-  deleteRecord(recordId: string): boolean {
+  deleteRecord(recordId: string, recordHint?: RecordItem): boolean {
     const idx = this.state.records.findIndex((r) => String(r.id) === String(recordId));
-    if (idx === -1) return false;
-    const targetRec = this.state.records[idx];
+    const targetRec = idx !== -1 ? this.state.records[idx] : recordHint;
+    if (!targetRec) return false;
 
     const user = this.getCurrentUser();
     if (!user || String(user.role).toUpperCase() !== 'ADMIN') return false;
@@ -1195,6 +1420,11 @@ class DataStore {
     this.state.records = this.state.records.filter(
       (r) => String(r.id) !== String(recordId)
     );
+    this.registerCounts[targetRec.registerId] = Math.max(
+      0,
+      (this.registerCounts[targetRec.registerId] || 1) - 1
+    );
+    this.bumpRecordsVersion();
 
     void db.upsertRecordToSupabase(marked).then((ok) => {
       if (!ok) this.failAndReload('Gagal menghapus data di database.');
@@ -1603,24 +1833,46 @@ class DataStore {
       return;
     }
 
-    const [fields, users, rekap, records, logs, batches] = await Promise.all([
+    const [fields, users, rekap, viewCounts, logs, batches] = await Promise.all([
       db.fetchFieldsFromSupabase(),
       db.fetchUsersFromSupabase(),
       health.tables.rekap_configs ? db.fetchRekapConfigsFromSupabase() : Promise.resolve(null),
-      db.fetchRecordsFromSupabase(),
+      db.fetchRegisterCountsFromSupabase(),
       db.fetchAuditLogsFromSupabase(500),
       health.tables.import_batches ? db.fetchImportBatchesFromSupabase(200) : Promise.resolve(null),
     ]);
+
+    const recordsPage = db.getSchemaFeatures().recordsPage;
+    let legacyRecords: RecordItem[] | null = null;
+    if (!recordsPage) {
+      // Skema lama (tanpa RPC app_records_page): tetap muat semua records agar
+      // aplikasi berfungsi; data akan diambil per halaman setelah SQL diperbarui.
+      legacyRecords = await db.fetchRecordsFromSupabase();
+    }
 
     this.state = {
       registers,
       fields: fields ?? [],
       users: users ?? [],
       rekap: rekap ?? INITIAL_REKAP_CONFIGS,
-      records: (records ?? []).filter((r) => !r.deletedAt),
+      // Mode lazy: cache records yang sudah dimuat dipertahankan, tidak di-reset.
+      records:
+        recordsPage || legacyRecords === null
+          ? this.state.records
+          : legacyRecords.filter((r) => !r.deletedAt),
       audit: logs ?? [],
       importBatches: batches ?? [],
     };
+
+    if (!recordsPage) {
+      this.allRecordsLoaded = legacyRecords !== null;
+      this.loadedRegisterIds = new Set(registers.flatMap((r) => [r.id, r.code]));
+      this.recomputeRegisterCounts();
+      this.bumpRecordsVersion();
+    } else {
+      if (this.allRecordsLoaded) this.recomputeRegisterCounts();
+      this.applyViewCounts(viewCounts);
+    }
 
     const latest = this.state.records.reduce(
       (acc, r) => (r.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
@@ -1672,6 +1924,7 @@ class DataStore {
 
         if (touched) {
           this.state.records = Array.from(map.values());
+          this.bumpRecordsVersion();
           this.sync.lastSyncAt = new Date().toISOString();
           this.sync.online = true;
         }
@@ -1681,6 +1934,8 @@ class DataStore {
       if (this.pollTick % 6 === 0) {
         const logs = await db.fetchAuditLogsFromSupabase(500);
         if (logs) this.state.audit = logs;
+        const counts = await db.fetchRegisterCountsFromSupabase();
+        if (counts) this.applyViewCounts(counts);
       }
 
       this.sync.lastError = null;
@@ -1772,9 +2027,13 @@ class DataStore {
       return { success: false, message: 'Database belum terhubung.' };
     }
     await this.refreshAll();
+    const totalRecords = this.state.registers.reduce(
+      (acc, r) => acc + this.getRegisterRecordCount(r.id),
+      0
+    );
     return {
       success: true,
-      message: `Data dimuat ulang dari database: ${this.state.registers.length} register, ${this.state.fields.length} kolom, ${this.getAllRecords().length} data.`,
+      message: `Data dimuat ulang dari database: ${this.state.registers.length} register, ${this.state.fields.length} kolom, ${totalRecords} data.`,
     };
   }
 
@@ -1814,6 +2073,12 @@ class DataStore {
   /** Tidak ada data lokal; cukup tarik ulang dari database. */
   resetToDefaultData(): void {
     this.state = emptyState();
+    this.loadedRegisterIds = new Set();
+    this.registerLoadPromises.clear();
+    this.allRecordsLoaded = false;
+    this.allRecordsPromise = null;
+    this.registerCounts = {};
+    this.bumpRecordsVersion();
     this.initialized = false;
     notifyListeners();
     void this.hydrate();

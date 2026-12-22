@@ -423,6 +423,105 @@ grant delete on public.users to anon, authenticated;
 -- Hapus kolom password lama (plaintext) setelah hash terisi.
 alter table public.users drop column if exists password;
 
+-- 10d. Query records berhalaman (pagination server-side) ---------------------
+-- RegisterView tidak lagi menarik semua baris records ke browser. Fungsi ini
+-- memfilter, mengurutkan, dan memotong baris di database lalu mengembalikan
+-- satu halaman + jumlah total. Aturan filter & urutan mengikuti perilaku
+-- aplikasi sebelumnya (lihat store.queryRecordsPage).
+create or replace function public.app_records_page(
+  p_register_id text,
+  p_search      text default null,
+  p_date_from   text default null,
+  p_date_to     text default null,
+  p_sort        text default 'seq_asc',
+  p_limit       integer default 10,
+  p_offset      integer default 0
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  v_where  text;
+  v_order  text;
+  v_seq    text;
+  v_date   text;
+  v_total  bigint;
+  v_rows   jsonb;
+  v_limit  integer := greatest(1, least(coalesce(p_limit, 10), 500));
+  v_offset integer := greatest(0, coalesce(p_offset, 0));
+begin
+  -- Nomor urut numerik: _sequence_number, lalu no_urut (digit awal), lalu 0.
+  v_seq := $e$case
+      when (rec.values->>'_sequence_number') ~ '^-?[0-9]+(\.[0-9]+)?$'
+        then (rec.values->>'_sequence_number')::numeric
+      when (rec.values->>'no_urut') ~ '^[0-9]+'
+        then substring(rec.values->>'no_urut' from '^[0-9]+')::numeric
+      else 0
+    end$e$;
+
+  -- Tanggal efektif (YYYY-MM-DD): values.tanggal, lalu nilai pertama yang
+  -- berbentuk tanggal ISO, lalu created_at (UTC) — sama seperti filter lama.
+  v_date := $e$coalesce(
+      case when left(coalesce(rec.values->>'tanggal', ''), 10) ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'
+        then left(rec.values->>'tanggal', 10) end,
+      (select left(kv.value, 10) from jsonb_each_text(rec.values) kv
+        where kv.value ~ '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])'
+        limit 1),
+      to_char(rec.created_at at time zone 'UTC', 'YYYY-MM-DD')
+    )$e$;
+
+  v_where := 'rec.register_id = $1 and rec.deleted_at is null';
+  if p_search is not null and btrim(p_search) <> '' then
+    v_where := v_where || format(
+      ' and exists (select 1 from jsonb_each_text(rec.values) kv where position(lower(%L) in lower(coalesce(kv.value, ''''))) > 0)',
+      btrim(p_search)
+    );
+  end if;
+  if p_date_from is not null and btrim(p_date_from) <> '' then
+    v_where := v_where || format(' and (%s) >= %L', v_date, btrim(p_date_from));
+  end if;
+  if p_date_to is not null and btrim(p_date_to) <> '' then
+    v_where := v_where || format(' and (%s) <= %L', v_date, btrim(p_date_to));
+  end if;
+
+  if p_sort = 'seq_desc' then
+    v_order := v_seq || ' desc, rec.created_at asc, rec.id asc';
+  elsif p_sort = 'date_desc' then
+    v_order := v_date || ' desc, rec.created_at desc, rec.id asc';
+  elsif p_sort = 'date_asc' then
+    v_order := v_date || ' asc, rec.created_at asc, rec.id asc';
+  else
+    v_order := v_seq || ' asc, rec.created_at asc, rec.id asc';
+  end if;
+
+  execute 'select count(*) from public.records rec where ' || v_where
+    into v_total
+    using p_register_id;
+
+  execute format(
+    'select coalesce(jsonb_agg(to_jsonb(t.rec) order by t.ord), ''[]''::jsonb)
+       from (
+         select rec, row_number() over (order by %s) as ord
+           from public.records rec
+          where %s
+          order by %s
+          limit %s offset %s
+       ) t',
+    v_order, v_where, v_order, v_limit, v_offset
+  )
+    into v_rows
+    using p_register_id;
+
+  return jsonb_build_object('total', v_total, 'rows', coalesce(v_rows, '[]'::jsonb));
+end;
+$$;
+
+grant execute on function public.app_records_page(text, text, text, text, text, integer, integer)
+  to anon, authenticated;
+
 -- 11. Statistik database (dipakai halaman "Database & SQL") -----------------
 create or replace view public.v_database_stats
 with (security_invoker = true) as
@@ -478,7 +577,9 @@ as $$
                where table_schema = 'public' and table_name = 'records' and column_name = 'dedup_key')
       and exists (select 1 from information_schema.columns
                where table_schema = 'public' and table_name = 'records' and column_name = 'import_batch_id'),
-    'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null
+    'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null,
+    'records_page_rpc',
+      to_regprocedure('public.app_records_page(text,text,text,text,text,integer,integer)') is not null
   );
 $$;
 

@@ -35,7 +35,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Calculate total records across all registers
   let totalRecordsCount = 0;
   registers.forEach((reg) => {
-    totalRecordsCount += store.getRecords(reg.id).length;
+    totalRecordsCount += store.getRegisterRecordCount(reg.id);
   });
 
   const bRegisters = registers.filter((r) => r.category === 'B1-B19');
@@ -175,7 +175,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3">
           {displayBRegisters.map((reg) => {
-            const recordsCount = store.getRecords(reg.id).length;
+            const recordsCount = store.getRegisterRecordCount(reg.id);
 
             return (
               <div
@@ -234,7 +234,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         {showRGroup && (
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 animate-in fade-in duration-200">
             {rRegisters.map((reg) => {
-              const recordsCount = store.getRecords(reg.id).length;
+              const recordsCount = store.getRegisterRecordCount(reg.id);
 
               return (
                 <div

@@ -537,7 +537,7 @@ export const RegisterColumnConfigView: React.FC = () => {
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {filteredRegisters.map((reg) => {
               const colCount = store.getFieldsByRegisterId(reg.id).length;
-              const recCount = store.getRecords(reg.id).length;
+              const recCount = store.getRegisterRecordCount(reg.id);
               const isBGroup = reg.category === 'B1-B19';
 
               return (

@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { X, Save, Clock, UserCheck, GitMerge, Search, Layers, Key } from 'lucide-react';
 import { RegisterField, RecordItem } from '../types';
-import { store } from '../services/store';
+import { store, subscribeStore } from '../services/store';
 
 interface RecordModalProps {
   isOpen: boolean;
@@ -23,6 +23,22 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   registerCode,
 }) => {
   const currentUser = store.getCurrentUser();
+  const [, setTick] = useState(0);
+  const recordsVersion = store.getRecordsVersion();
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    return subscribeStore(() => setTick((t) => t + 1));
+  }, [isOpen]);
+
+  // Cache record dimuat lazy: pastikan register aktif & register referensi
+  // sudah termuat agar nomor urut berikutnya dan daftar relasi akurat.
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const reg = store.getRegisterByCode(registerCode);
+    if (reg) void store.ensureRegisterRecords(reg.id);
+  }, [isOpen, registerCode]);
+
   const currentFormattedTime = new Date().toLocaleString('id-ID', {
     weekday: 'long',
     year: 'numeric',
@@ -47,6 +63,14 @@ export const RecordModal: React.FC<RecordModalProps> = ({
   });
 
   const [searchWord, setSearchWord] = useState<string>('');
+
+  // Cache record dimuat lazy: pastikan register referensi sudah termuat agar
+  // daftar relasi & nomor identitasnya tampil akurat.
+  React.useEffect(() => {
+    if (!isOpen || !refRegisterCode) return;
+    const src = store.getRegisterByCode(refRegisterCode);
+    if (src) void store.ensureRegisterRecords(src.id);
+  }, [isOpen, refRegisterCode]);
 
   const [formValues, setFormValues] = useState<Record<string, any>>(() => {
     if (initialRecord) return { ...initialRecord.values };
@@ -134,7 +158,7 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     const sourceReg = store.getRegisterByCode(refRegisterCode);
     if (!sourceReg) return [];
     return store.getRecords(sourceReg.id);
-  }, [refRegisterCode, isOpen, initialRecord]);
+  }, [refRegisterCode, isOpen, initialRecord, recordsVersion]);
 
   // Filter parent records by search word (search by word feature!)
   const filteredParentRecords = useMemo(() => {

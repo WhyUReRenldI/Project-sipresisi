@@ -52,6 +52,16 @@ export const ImportExportModal: React.FC = () => {
     return subscribeStore(() => setTick((t) => t + 1));
   }, []);
 
+  // Import/export membutuhkan seluruh records (deteksi duplikat, backup JSON,
+  // riwayat batch). Dimuat lazy saat halaman ini dibuka.
+  useEffect(() => {
+    if (!store.areAllRecordsLoaded()) {
+      void store.ensureAllRecords();
+    }
+  }, []);
+
+  const recordsVersion = store.getRecordsVersion();
+
   const selectedRegister = store.getRegisterByCode(selectedRegCode);
   const fields = selectedRegister ? store.getFieldsByRegisterId(selectedRegister.id) : [];
 
@@ -65,7 +75,7 @@ export const ImportExportModal: React.FC = () => {
     if (!previewData || !previewRegister) return null;
     const existing = store.getRecords(previewRegister.id);
     return analyzeDuplicateRows(previewFields, existing, previewData);
-  }, [previewData, previewRegCode, previewFields.length]);
+  }, [previewData, previewRegCode, previewFields.length, recordsVersion]);
 
   const previewIdentityKey = previewRegister ? getIdentityFieldKey(previewFields) : null;
   const previewDuplicateIndexes = useMemo(() => {
@@ -343,7 +353,14 @@ export const ImportExportModal: React.FC = () => {
     }
   };
 
-  const handleExportJSONBackup = () => {
+  const handleExportJSONBackup = async () => {
+    if (!store.areAllRecordsLoaded()) {
+      await store.ensureAllRecords();
+    }
+    if (!store.areAllRecordsLoaded()) {
+      alert('Data belum selesai dimuat dari database. Coba lagi sebentar.');
+      return;
+    }
     const fullBackup = {
       registers: store.getRegisters(),
       fields: store.getAllFields(),

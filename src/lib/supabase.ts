@@ -121,6 +121,7 @@ export interface DatabaseHealth {
   features: {
     dedupColumns: boolean;
     importBatches: boolean;
+    recordsPage: boolean;
   };
   error?: string;
   checkedAt: string;
@@ -138,9 +139,18 @@ const emptyStatus = (): TableStatus => ({
 
 let dedupColumnsSupported = false;
 let importBatchesSupported = false;
+let recordsPageSupported = false;
 
-export function getSchemaFeatures(): { dedupColumns: boolean; importBatches: boolean } {
-  return { dedupColumns: dedupColumnsSupported, importBatches: importBatchesSupported };
+export function getSchemaFeatures(): {
+  dedupColumns: boolean;
+  importBatches: boolean;
+  recordsPage: boolean;
+} {
+  return {
+    dedupColumns: dedupColumnsSupported,
+    importBatches: importBatchesSupported,
+    recordsPage: recordsPageSupported,
+  };
 }
 
 const errorText = (err: any): string =>
@@ -178,7 +188,7 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     missing: [...SUPABASE_TABLES],
     counts: {},
     authReady: false,
-    features: { dedupColumns: false, importBatches: false },
+    features: { dedupColumns: false, importBatches: false, recordsPage: false },
     checkedAt: new Date().toISOString(),
   };
   if (!client) return { ...base, error: 'Kredensial Supabase belum diatur.' };
@@ -193,9 +203,11 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
       const features = {
         dedupColumns: Boolean((data as any).dedup_columns),
         importBatches: Boolean((data as any).import_batches),
+        recordsPage: Boolean((data as any).records_page_rpc),
       };
       dedupColumnsSupported = features.dedupColumns;
       importBatchesSupported = features.importBatches;
+      recordsPageSupported = features.recordsPage;
       const health: DatabaseHealth = {
         ...base,
         reachable: true,
@@ -231,12 +243,20 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
   }
 
   const probeDedup = await client.from('records').select('dedup_key').range(0, 0);
+  // RPC app_records_page (pagination server-side) belum ada di skema lama:
+  // probe ringan, kalau gagal aplikasi memakai fallback memuat per register.
+  const probePage = await client.rpc('app_records_page', {
+    p_register_id: '__probe__',
+    p_limit: 1,
+  });
   const features = {
     dedupColumns: !probeDedup.error,
     importBatches: tables.import_batches,
+    recordsPage: !probePage.error,
   };
   dedupColumnsSupported = features.dedupColumns;
   importBatchesSupported = features.importBatches;
+  recordsPageSupported = features.recordsPage;
 
   const health: DatabaseHealth = {
     ...base,
@@ -771,9 +791,110 @@ const mapRecord = (item: any): RecordItem => ({
   _synced: true,
 });
 
+export const mapRecordRow = mapRecord;
+
 /** Baris cermin lama (register_id = _sys_*) bukan data register. */
 const isUserRecordRow = (row: any): boolean =>
   !String(row?.register_id || '').startsWith('_sys_');
+
+/**
+ * Ambil satu halaman records untuk satu register langsung di database
+ * (RPC app_records_page): filter, urut, potong, dan hitung total di Postgres
+ * sehingga browser tidak perlu menarik seluruh baris register.
+ */
+export interface RecordsPageQueryParams {
+  registerId: string;
+  search?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sort?: 'seq_asc' | 'seq_desc' | 'date_desc' | 'date_asc';
+  limit: number;
+  offset: number;
+}
+
+export async function fetchRecordsPageFromSupabase(
+  params: RecordsPageQueryParams
+): Promise<{ rows: RecordItem[]; total: number } | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client.rpc('app_records_page', {
+      p_register_id: params.registerId,
+      p_search: params.search?.trim() || null,
+      p_date_from: params.dateFrom || null,
+      p_date_to: params.dateTo || null,
+      p_sort: params.sort || 'seq_asc',
+      p_limit: params.limit,
+      p_offset: params.offset,
+    });
+    if (error) {
+      if (isMissingFunctionError(error)) recordsPageSupported = false;
+      else console.warn('Supabase records page:', errorText(error));
+      return null;
+    }
+    const payload = data as any;
+    if (!payload || typeof payload !== 'object') return null;
+    const rows = Array.isArray(payload.rows) ? payload.rows.map(mapRecord) : [];
+    return { rows, total: Number(payload.total) || 0 };
+  } catch (err) {
+    console.warn('Failed to fetch records page from Supabase:', err);
+    return null;
+  }
+}
+
+/** Semua record aktif milik satu register (dipakai saat register dibuka/diedit). */
+export async function fetchRecordsByRegisterFromSupabase(
+  registerId: string
+): Promise<RecordItem[] | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+
+  const pageSize = 1000;
+  const rows: any[] = [];
+  try {
+    for (let from = 0; ; from += pageSize) {
+      const { data, error } = await client
+        .from('records')
+        .select(RECORD_COLUMNS)
+        .eq('register_id', registerId)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(from, from + pageSize - 1);
+
+      if (error) {
+        console.warn('Supabase fetch records by register:', errorText(error));
+        return rows.length ? rows.map(mapRecord) : null;
+      }
+      if (!data || data.length === 0) break;
+      rows.push(...data.filter(isUserRecordRow));
+      if (data.length < pageSize) break;
+    }
+  } catch (err) {
+    console.error('Failed to fetch register records from Supabase:', err);
+    return null;
+  }
+  return rows.map(mapRecord);
+}
+
+/** Jumlah record aktif per register (view v_register_stats, satu request ringan). */
+export async function fetchRegisterCountsFromSupabase(): Promise<Record<string, number> | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  try {
+    const { data, error } = await client
+      .from('v_register_stats')
+      .select('code,active_records');
+    if (error || !data || data.length === 0) return null;
+    const out: Record<string, number> = {};
+    data.forEach((row: any) => {
+      out[row.code] = Number(row.active_records) || 0;
+    });
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Ambil SEMUA record dengan pagination. PostgREST membatasi 1000 baris per

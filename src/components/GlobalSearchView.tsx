@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Search, BookOpen, ArrowRight, CornerDownRight, Database, CheckCircle2, Loader2 } from 'lucide-react';
-import { store } from '../services/store';
+import { store, subscribeStore } from '../services/store';
 import { SearchResult } from '../types';
 
 interface GlobalSearchViewProps {
@@ -15,6 +15,28 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
+  const [, setTick] = useState(0);
+  const [loadingIndex, setLoadingIndex] = useState(() => !store.areAllRecordsLoaded());
+  const recordsVersion = store.getRecordsVersion();
+
+  useEffect(() => subscribeStore(() => setTick((t) => t + 1)), []);
+
+  // Global search butuh indeks semua records; dimuat lazy saat halaman dibuka.
+  useEffect(() => {
+    let alive = true;
+    if (!store.areAllRecordsLoaded()) {
+      setLoadingIndex(true);
+      store
+        .ensureAllRecords()
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setLoadingIndex(false);
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useEffect(() => {
     const trimmed = query.trim();
@@ -34,7 +56,7 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   const MAX_RESULTS = 100;
   const search = useMemo(
     () => store.searchGlobal(debouncedQuery, MAX_RESULTS),
-    [debouncedQuery]
+    [debouncedQuery, recordsVersion]
   );
   const results = search.results;
 
@@ -88,10 +110,10 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
       {/* Search Stats */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-gray-500">
         <span className="flex items-center gap-2">
-          {isSearching ? (
+          {isSearching || loadingIndex ? (
             <>
               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
-              Mencari...
+              {loadingIndex ? 'Memuat indeks pencarian...' : 'Mencari...'}
             </>
           ) : (
             <>
@@ -108,7 +130,15 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
 
       {/* Results List Grouped by Register */}
       <div className="space-y-6">
-        {Object.keys(groupedResults).length === 0 ? (
+        {loadingIndex ? (
+          <div className="p-12 text-center rounded-xl border border-gray-200 bg-white">
+            <Loader2 className="mx-auto h-8 w-8 text-blue-500 animate-spin mb-2" />
+            <p className="font-bold text-gray-700 text-xs">Memuat indeks pencarian…</p>
+            <p className="text-xs text-gray-400 mt-1">
+              Menarik data dari seluruh register untuk pencarian lintas register.
+            </p>
+          </div>
+        ) : Object.keys(groupedResults).length === 0 ? (
           <div className="p-12 text-center rounded-xl border border-gray-200 bg-white">
             <Database className="mx-auto h-10 w-10 text-gray-300 mb-2" />
             <p className="font-bold text-gray-700 text-xs">No matching database records found</p>

@@ -36,12 +36,31 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [, setTick] = useState(0);
+  const [loadingAllRecords, setLoadingAllRecords] = useState(() => !store.areAllRecordsLoaded());
 
   useEffect(() => {
     const unsub = subscribeStore(() => {
       setTick((t) => t + 1);
     });
     return unsub;
+  }, []);
+
+  // Rekap membutuhkan seluruh records lintas register; muat sekali secara lazy
+  // (tidak lagi ikut saat boot/register view).
+  useEffect(() => {
+    let alive = true;
+    if (!store.areAllRecordsLoaded()) {
+      setLoadingAllRecords(true);
+      store
+        .ensureAllRecords()
+        .catch(() => {})
+        .finally(() => {
+          if (alive) setLoadingAllRecords(false);
+        });
+    }
+    return () => {
+      alive = false;
+    };
   }, []);
 
   // Reset ke halaman 1 setiap filter / pencarian / urutan / jumlah baris berubah
@@ -51,6 +70,18 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
 
   const { columns, rows, maxRows } = store.getDynamicRekapMatrix();
   const currentUser = store.getCurrentUser();
+
+  if (loadingAllRecords || !store.areAllRecordsLoaded()) {
+    return (
+      <div className="p-12 my-8 text-center rounded-xl border border-gray-200 bg-white max-w-7xl mx-auto">
+        <div className="mx-auto mb-3 h-7 w-7 rounded-full border-2 border-gray-200 border-t-blue-600 animate-spin" />
+        <p className="font-bold text-gray-700 text-xs">Memuat data rekapitulasi…</p>
+        <p className="text-[11px] text-gray-400 mt-1">
+          Menarik data dari seluruh register untuk menyusun matriks rekap.
+        </p>
+      </div>
+    );
+  }
 
   // Filter rows based on search term and date range
   const filteredRows = rows.filter((row) => {

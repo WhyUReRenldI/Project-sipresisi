@@ -36,11 +36,15 @@ interface RegisterViewProps {
 export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
   const [, setTick] = useState(0);
   const [searchTerm, setSearchTerm] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [sortMode, setSortMode] = useState<'seq_asc' | 'seq_desc' | 'date_desc' | 'date_asc'>('seq_asc');
   const [pageSize, setPageSize] = useState<number>(10);
   const [currentPage, setCurrentPage] = useState<number>(1);
+  const [pageRows, setPageRows] = useState<RecordItem[]>([]);
+  const [totalRows, setTotalRows] = useState<number>(0);
+  const [isLoadingRows, setIsLoadingRows] = useState<boolean>(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [editingRecord, setEditingRecord] = useState<RecordItem | undefined>(undefined);
@@ -79,15 +83,67 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     return unsub;
   }, []);
 
+  // Debounce pencarian: data dicari di server (RPC), jadi tidak perlu request
+  // tiap ketikan.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchTerm.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
   // Reset ke halaman 1 setiap filter / pencarian / urutan / jumlah baris berubah
   useEffect(() => {
     setCurrentPage(1);
-  }, [registerCode, searchTerm, startDate, endDate, sortMode, pageSize]);
+  }, [registerCode, debouncedSearch, startDate, endDate, sortMode, pageSize]);
+
+  // Saat pindah register, jangan tampilkan baris register sebelumnya.
+  useEffect(() => {
+    setPageRows([]);
+    setTotalRows(0);
+    setIsLoadingRows(true);
+  }, [registerCode]);
 
   const register = store.getRegisterByCode(registerCode);
   const fields = register ? store.getFieldsByRegisterId(register.id) : [];
-  const records = register ? store.getRecords(register.id) : [];
   const currentUser = store.getCurrentUser();
+  const recordsVersion = store.getRecordsVersion();
+
+  // Ambil satu halaman data dari database (server-side pagination). tick ikut
+  // sebagai dependency agar halaman dimuat ulang setelah mutasi / polling.
+  useEffect(() => {
+    if (!register) return;
+    let cancelled = false;
+    setIsLoadingRows(true);
+    store
+      .queryRecordsPage({
+        registerId: register.id,
+        search: debouncedSearch,
+        startDate,
+        endDate,
+        sortMode,
+        page: currentPage,
+        pageSize,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const maxPage = Math.max(1, Math.ceil(res.total / pageSize));
+        if (currentPage > maxPage) {
+          setTotalRows(res.total);
+          setCurrentPage(maxPage);
+          return;
+        }
+        setPageRows(res.rows);
+        setTotalRows(res.total);
+        setIsLoadingRows(false);
+      })
+      .catch((err) => {
+        console.warn('Gagal memuat halaman data:', err);
+        if (!cancelled) setIsLoadingRows(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [register?.id, debouncedSearch, startDate, endDate, sortMode, currentPage, pageSize, recordsVersion]);
 
   if (!register) {
     return (
@@ -97,69 +153,13 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     );
   }
 
-  // Search & Date filter
-  const filteredRecords = records.filter((rec) => {
-    // Filter rentang tanggal
-    if (startDate || endDate) {
-      let recDateStr = '';
-      if (rec.values?.tanggal) {
-        recDateStr = String(rec.values.tanggal);
-      } else {
-        const foundVal = Object.values(rec.values || {}).find(
-          (v) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)
-        );
-        if (foundVal) recDateStr = String(foundVal);
-        else if (rec.createdAt) recDateStr = rec.createdAt.substring(0, 10);
-      }
-
-      if (recDateStr) {
-        const dateOnly = recDateStr.substring(0, 10);
-        if (startDate && dateOnly < startDate) return false;
-        if (endDate && dateOnly > endDate) return false;
-      } else {
-        return false;
-      }
-    }
-
-    if (!searchTerm) return true;
-    const q = searchTerm.toLowerCase();
-    return Object.values(rec.values).some((val) =>
-      String(val ?? '').toLowerCase().includes(q)
-    );
-  });
-
-  // Sort records
-  const sortedRecords = [...filteredRecords].sort((a, b) => {
-    if (sortMode === 'seq_asc') {
-      const seqA = Number(a.values?._sequence_number) || parseInt(String(a.values?.no_urut || '0'), 10) || 0;
-      const seqB = Number(b.values?._sequence_number) || parseInt(String(b.values?.no_urut || '0'), 10) || 0;
-      return seqA - seqB;
-    }
-    if (sortMode === 'seq_desc') {
-      const seqA = Number(a.values?._sequence_number) || parseInt(String(a.values?.no_urut || '0'), 10) || 0;
-      const seqB = Number(b.values?._sequence_number) || parseInt(String(b.values?.no_urut || '0'), 10) || 0;
-      return seqB - seqA;
-    }
-    if (sortMode === 'date_desc') {
-      const dateA = new Date(a.values?.tanggal || a.createdAt).getTime();
-      const dateB = new Date(b.values?.tanggal || b.createdAt).getTime();
-      return dateB - dateA;
-    }
-    if (sortMode === 'date_asc') {
-      const dateA = new Date(a.values?.tanggal || a.createdAt).getTime();
-      const dateB = new Date(b.values?.tanggal || b.createdAt).getTime();
-      return dateA - dateB;
-    }
-    return 0;
-  });
-
-  // Pagination (10 / 20 / 50 / 100 baris per halaman)
-  const totalRows = sortedRecords.length;
+  // Pagination (10 / 20 / 50 / 100 baris per halaman) — total & baris berasal
+  // dari database, bukan dari seluruh records di browser.
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const page = Math.min(Math.max(1, currentPage), totalPages);
   const startIndex = totalRows === 0 ? 0 : (page - 1) * pageSize;
-  const endIndex = Math.min(startIndex + pageSize, totalRows);
-  const paginatedRecords = sortedRecords.slice(startIndex, endIndex);
+  const paginatedRecords = pageRows;
+  const endIndex = Math.min(startIndex + paginatedRecords.length, totalRows);
 
   const hasGroupHeaders = fields.some((f) => !!f.groupHeader);
 
@@ -221,13 +221,15 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     return { topRow, bottomRowFields };
   }, [fields, hasGroupHeaders]);
 
-  const handleCreateNew = () => {
+  const handleCreateNew = async () => {
+    await store.ensureRegisterRecords(register.id);
     setEditingRecord(undefined);
     setIsModalOpen(true);
   };
 
-  const handleEdit = (record: RecordItem) => {
-    setEditingRecord(record);
+  const handleEdit = async (record: RecordItem) => {
+    await store.ensureRegisterRecords(register.id);
+    setEditingRecord(store.getRecordById(record.id) ?? record);
     setIsModalOpen(true);
   };
 
@@ -265,12 +267,12 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
   };
 
   const handleExportCSV = () => {
-    if (records.length === 0) return;
+    if (paginatedRecords.length === 0) return;
 
     const headers = ['No', ...fields.map((f) => `"${f.fieldLabel}"`), 'Pembuat', 'Tanggal Buat'].join(',');
-    const csvRows = filteredRecords.map((r, idx) => {
+    const csvRows = paginatedRecords.map((r, idx) => {
       const vals = fields.map((f) => `"${(r.values[f.fieldKey] ?? '').toString().replace(/"/g, '""')}"`);
-      return [`${idx + 1}`, ...vals, `"${r.createdBy}"`, `"${r.createdAt.slice(0, 10)}"`].join(',');
+      return [`${startIndex + idx + 1}`, ...vals, `"${r.createdBy}"`, `"${r.createdAt.slice(0, 10)}"`].join(',');
     });
 
     const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers, ...csvRows].join('\n');
@@ -304,7 +306,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
             )}
           </div>
           <p className="mt-1 text-xs font-medium text-gray-500">
-            Category: {register.category} • <span className="font-mono">{records.length}</span> Total Rows Rendered
+            Category: {register.category} • <span className="font-mono">{totalRows}</span> Total Rows Rendered
           </p>
         </div>
 
@@ -549,17 +551,26 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
               )}
             </thead>
             <tbody className="divide-y divide-gray-100 font-mono text-[11px] text-gray-800">
-              {sortedRecords.length === 0 ? (
+              {paginatedRecords.length === 0 ? (
                 <tr>
                   <td
                     colSpan={fields.length + 3}
                     className="px-4 py-12 text-center text-gray-400"
                   >
-                    <BookOpen className="mx-auto h-8 w-8 mb-2 text-gray-300" />
-                    <p className="font-bold text-gray-700 text-xs">Belum ada data pada register ini</p>
-                    <p className="text-[11px] text-gray-400 mt-1">
-                      Klik "NEW DATA ENTRY" untuk menambahkan baris data baru.
-                    </p>
+                    {isLoadingRows ? (
+                      <>
+                        <div className="mx-auto mb-2 h-6 w-6 rounded-full border-2 border-gray-200 border-t-blue-600 animate-spin" />
+                        <p className="font-bold text-gray-600 text-xs">Memuat data…</p>
+                      </>
+                    ) : (
+                      <>
+                        <BookOpen className="mx-auto h-8 w-8 mb-2 text-gray-300" />
+                        <p className="font-bold text-gray-700 text-xs">Belum ada data pada register ini</p>
+                        <p className="text-[11px] text-gray-400 mt-1">
+                          Klik "NEW DATA ENTRY" untuk menambahkan baris data baru.
+                        </p>
+                      </>
+                    )}
                   </td>
                 </tr>
               ) : (
@@ -686,7 +697,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
 
         {/* Footer Technical Status */}
         <div className="h-10 bg-gray-50 border-t border-gray-200 px-4 flex items-center justify-between text-[10px] text-gray-500 font-bold uppercase font-mono">
-          <span>Register Code: {register.code} | Total Items: {filteredRecords.length}</span>
+          <span>Register Code: {register.code} | Total Items: {totalRows}</span>
           <div className="flex gap-2 text-gray-400">
             <span>Status: Ready</span>
           </div>
@@ -748,8 +759,9 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const ok = store.deleteRecord(deleteConfirmRecordId);
+                onClick={async () => {
+                  const target = pageRows.find((r) => r.id === deleteConfirmRecordId);
+                  const ok = store.deleteRecord(deleteConfirmRecordId, target);
                   if (ok) {
                     setDeleteConfirmRecordId(null);
                   } else {
