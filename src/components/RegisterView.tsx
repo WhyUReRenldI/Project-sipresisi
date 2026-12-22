@@ -709,14 +709,14 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
         isOpen={isPrintModalOpen}
         onClose={() => setIsPrintModalOpen(false)}
         title={`REGISTER PERKARA ${register.code}`}
-        subtitle={`${register.name.toUpperCase()} - ${register.category}`}
+        subtitle={`${register.name.toUpperCase()} - ${register.category} • Halaman ${page} dari ${totalPages} (${paginatedRecords.length} dari ${totalRows} baris)`}
         columns={fields.map((f) => ({ id: f.fieldKey, label: f.fieldLabel }))}
-        rows={filteredRecords.map((r) => ({
+        rows={paginatedRecords.map((r) => ({
           ...r.values,
           createdBy: r.createdBy,
           createdAt: r.createdAt ? r.createdAt.slice(0, 10) : '',
         }))}
-        filename={`Register_${register.code}_${register.name.replace(/\s+/g, '_')}`}
+        filename={`Register_${register.code}_${register.name.replace(/\s+/g, '_')}_Hal${page}`}
         operatorName={currentUser?.name || 'Petugas Operator'}
       />
 
