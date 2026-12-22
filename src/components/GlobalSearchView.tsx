@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Search, BookOpen, ArrowRight, CornerDownRight, Database, CheckCircle2 } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Search, BookOpen, ArrowRight, CornerDownRight, Database, CheckCircle2, Loader2 } from 'lucide-react';
 import { store } from '../services/store';
 import { SearchResult } from '../types';
 
@@ -10,8 +10,33 @@ interface GlobalSearchViewProps {
 export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   onSelectRegisterRecord,
 }) => {
+  // Input dikendalikan langsung (tanpa menunggu pencarian) supaya ketikan
+  // tidak pernah macet; pencarian dijalankan setelah jeda singkat.
   const [query, setQuery] = useState('');
-  const results = store.searchGlobal(query);
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [isSearching, setIsSearching] = useState(false);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery('');
+      setIsSearching(false);
+      return;
+    }
+    setIsSearching(true);
+    const timer = setTimeout(() => {
+      setDebouncedQuery(trimmed);
+      setIsSearching(false);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const MAX_RESULTS = 100;
+  const search = useMemo(
+    () => store.searchGlobal(debouncedQuery, MAX_RESULTS),
+    [debouncedQuery]
+  );
+  const results = search.results;
 
   // Group search results by register code
   const groupedResults: Record<string, SearchResult[]> = {};
@@ -61,11 +86,24 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
       </div>
 
       {/* Search Stats */}
-      <div className="flex items-center justify-between text-xs font-mono text-gray-500">
-        <span>
-          Matching records: <strong className="text-gray-900 font-bold">{results.length}</strong> entries found for keyword "{query}"
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-gray-500">
+        <span className="flex items-center gap-2">
+          {isSearching ? (
+            <>
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+              Mencari...
+            </>
+          ) : (
+            <>
+              Matching records: <strong className="text-gray-900 font-bold">{search.total}</strong> entries found for keyword "{debouncedQuery}"
+            </>
+          )}
         </span>
-        <span>Registry Index: Active</span>
+        <span>
+          {search.truncated
+            ? `Menampilkan ${results.length} hasil pertama — perjelas kata kunci`
+            : 'Registry Index: Active'}
+        </span>
       </div>
 
       {/* Results List Grouped by Register */}

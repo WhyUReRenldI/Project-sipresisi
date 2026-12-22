@@ -1241,25 +1241,45 @@ class DataStore {
   // -------------------------------------------------------------------------
   // Search & audit
   // -------------------------------------------------------------------------
-  searchGlobal(query: string): SearchResult[] {
-    if (!query || query.trim().length === 0) return [];
+  searchGlobal(
+    query: string,
+    limit = 100
+  ): { results: SearchResult[]; total: number; truncated: boolean } {
+    const q = query.trim().toLowerCase();
+    if (!q) return { results: [], total: 0, truncated: false };
 
-    const q = query.toLowerCase().trim();
-    const registers = this.getRegisters();
-    const allFields = this.getAllFields();
+    // Index register & field sekali per pencarian. Versi lama memanggil
+    // registers.find() dan allFields.filter() di dalam loop setiap record —
+    // dengan ribuan record itu membuat UI membeku di setiap ketikan.
+    const regByKey = new Map<string, Register>();
+    for (const r of this.state.registers) {
+      regByKey.set(r.id, r);
+      regByKey.set(r.code, r);
+    }
+    const fieldsByReg = new Map<string, RegisterField[]>();
+    for (const f of this.state.fields) {
+      if (!f.isActive) continue;
+      const arr = fieldsByReg.get(f.registerId);
+      if (arr) arr.push(f);
+      else fieldsByReg.set(f.registerId, [f]);
+    }
+
     const results: SearchResult[] = [];
+    let total = 0;
 
-    this.getAllRecords().forEach((rec) => {
-      const reg = registers.find((r) => r.id === rec.registerId || r.code === rec.registerId);
-      if (!reg || !reg.isActive) return;
+    for (const rec of this.getAllRecords()) {
+      const reg = regByKey.get(rec.registerId);
+      if (!reg || !reg.isActive) continue;
+      const fields = fieldsByReg.get(rec.registerId);
+      if (!fields) continue;
 
-      allFields
-        .filter((f) => f.registerId === rec.registerId && f.isActive)
-        .forEach((field) => {
-          const val = rec.values[field.fieldKey];
-          if (val === undefined || val === null) return;
-          const valStr = String(val);
-          if (valStr.toLowerCase().includes(q)) {
+      for (const field of fields) {
+        const val = rec.values[field.fieldKey];
+        if (val === undefined || val === null) continue;
+        const valStr = String(val);
+        if (valStr.toLowerCase().includes(q)) {
+          total++;
+          if (results.length < limit) {
             results.push({
               registerCode: reg.code,
               registerName: reg.name,
@@ -1270,10 +1290,11 @@ class DataStore {
               recordValues: rec.values,
             });
           }
-        });
-    });
+        }
+      }
+    }
 
-    return results;
+    return { results, total, truncated: total > results.length };
   }
 
   getAuditLogs(): AuditLog[] {
