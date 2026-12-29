@@ -1419,12 +1419,24 @@ export const INITIAL_FIELDS: RegisterField[] = [
     "isActive": true
   },
   {
+    "id": "f_B12_1798560000000",
+    "registerId": "B12",
+    "fieldKey": "sudah_stempel",
+    "fieldLabel": "SUDAH STEMPEL / CAP DINAS (CHECKLIST)",
+    "fieldType": "boolean",
+    "displayOrder": 6,
+    "isRequired": false,
+    "isSearchable": true,
+    "isRekapSource": true,
+    "isActive": true
+  },
+  {
     "id": "f_B12_6",
     "registerId": "B12",
     "fieldKey": "keterangan",
     "fieldLabel": "PENYIDIK/UNIT",
     "fieldType": "textarea",
-    "displayOrder": 6,
+    "displayOrder": 7,
     "isRequired": false,
     "isSearchable": true,
     "isRekapSource": true,

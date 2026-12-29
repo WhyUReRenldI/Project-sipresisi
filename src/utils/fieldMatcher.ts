@@ -42,6 +42,10 @@ export function extractFieldValueFromRow(
   // no_urut (sudah ditangani pada pencocokan persis di atas).
   if (normFieldKey === 'nourut') return '';
 
+  // Field checkbox hanya boleh cocok lewat nama kolom yang persis/sama;
+  // jangan pakai pencocokan sinonim di bawah agar tidak menyalin kolom lain.
+  if (field.fieldType === 'boolean') return '';
+
   // 3. First Pass: Normalized Key or Label Match (Ignores spaces, dots, dashes, underscores, case)
   for (const rKey of rawKeys) {
     const val = rawRowObj[rKey];

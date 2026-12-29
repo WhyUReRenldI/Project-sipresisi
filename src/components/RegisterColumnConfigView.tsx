@@ -853,6 +853,7 @@ export const RegisterColumnConfigView: React.FC = () => {
                     <option value="datetime">Tanggal & Waktu (Datetime)</option>
                     <option value="number">Angka / Jumlah (Number)</option>
                     <option value="select">Pilihan Dropdown (Select)</option>
+                    <option value="boolean">Checkbox (Ya/Tidak)</option>
                   </select>
                 </div>
 
@@ -1088,6 +1089,7 @@ export const RegisterColumnConfigView: React.FC = () => {
                                   <option value="datetime">DATETIME</option>
                                   <option value="number">NUMBER</option>
                                   <option value="select">SELECT</option>
+                                  <option value="boolean">BOOLEAN (CHECKBOX)</option>
                                 </select>
                                 <span className="font-mono text-[10px] bg-slate-100 text-slate-700 px-1.5 py-1 rounded truncate border border-slate-200">
                                   {col.fieldKey}
@@ -1290,6 +1292,7 @@ export const RegisterColumnConfigView: React.FC = () => {
                     <option value="datetime">Tanggal & Waktu (Datetime)</option>
                     <option value="number">Angka / Jumlah (Number)</option>
                     <option value="select">Pilihan Dropdown (Select)</option>
+                    <option value="boolean">Checkbox (Ya/Tidak)</option>
                   </select>
                 </div>
               </div>

@@ -1,5 +1,6 @@
 import { RegisterField } from '../types';
 import { extractFieldValueFromRow, normalizeKey } from './fieldMatcher';
+import { parseCheckboxValue } from './fieldValue';
 
 export interface ImportIssue {
   row: number;
@@ -249,7 +250,8 @@ export function analyzeImportTable(
 
     const rowObj: Record<string, any> = {};
     fields.forEach((f) => {
-      rowObj[f.fieldKey] = extractFieldValueFromRow(rawRowObj, f);
+      const extracted = extractFieldValueFromRow(rawRowObj, f);
+      rowObj[f.fieldKey] = f.fieldType === 'boolean' ? parseCheckboxValue(extracted) : extracted;
     });
 
     // Preserve raw keys for custom columns / fallback.

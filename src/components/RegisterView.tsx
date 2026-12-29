@@ -25,6 +25,7 @@ import { store, subscribeStore } from '../services/store';
 import { RecordItem, RegisterField } from '../types';
 import { formatSequenceNumber } from '../utils/sequence';
 import { extractFieldValueFromRow } from '../utils/fieldMatcher';
+import { isCheckedValue } from '../utils/fieldValue';
 import { RecordModal } from './RecordModal';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { t } from '../utils/i18n';
@@ -53,7 +54,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
   // Field Customization State
   const [isAddFieldOpen, setIsAddFieldOpen] = useState(false);
   const [newFieldLabel, setNewFieldLabel] = useState('');
-  const [newFieldType, setNewFieldType] = useState<'text' | 'textarea' | 'number' | 'date'>('text');
+  const [newFieldType, setNewFieldType] = useState<'text' | 'textarea' | 'number' | 'date' | 'boolean'>('text');
 
   // State for Editing Register Title
   const [isEditTitleModalOpen, setIsEditTitleModalOpen] = useState(false);
@@ -271,7 +272,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
 
     const headers = ['No', ...fields.map((f) => `"${f.fieldLabel}"`), 'Pembuat', 'Tanggal Buat'].join(',');
     const csvRows = paginatedRecords.map((r, idx) => {
-      const vals = fields.map((f) => `"${(r.values[f.fieldKey] ?? '').toString().replace(/"/g, '""')}"`);
+      const vals = fields.map((f) => {
+        if (f.fieldType === 'boolean') return `"${isCheckedValue(r.values[f.fieldKey]) ? 'YA' : ''}"`;
+        return `"${(r.values[f.fieldKey] ?? '').toString().replace(/"/g, '""')}"`;
+      });
       return [`${startIndex + idx + 1}`, ...vals, `"${r.createdBy}"`, `"${r.createdAt.slice(0, 10)}"`].join(',');
     });
 
@@ -363,6 +367,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
               <option value="textarea">Teks Panjang</option>
               <option value="number">Angka</option>
               <option value="date">Tanggal</option>
+              <option value="boolean">Checkbox (Ya/Tidak)</option>
             </select>
             <button
               onClick={handleAddNewCustomField}
@@ -593,7 +598,17 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
                       }
                       return (
                         <td key={f.id} className={`p-4 border-r border-gray-100 ${f.fieldKey === 'no_urut' ? 'font-mono font-bold text-blue-900 bg-blue-50/30' : 'text-[#1a1c1e] font-medium'}`}>
-                          {val !== undefined && val !== null && String(val).trim() !== ''
+                          {f.fieldType === 'boolean' ? (
+                            isCheckedValue(val) ? (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-[10px] font-bold text-emerald-800 whitespace-nowrap">
+                                ✓ SUDAH
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-gray-100 border border-gray-200 px-2 py-0.5 text-[10px] font-bold text-gray-500 whitespace-nowrap">
+                                ☐ BELUM
+                              </span>
+                            )
+                          ) : val !== undefined && val !== null && String(val).trim() !== ''
                             ? String(val)
                             : <span className="text-gray-300 italic">N/A</span>}
                         </td>
@@ -722,11 +737,17 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
         title={`REGISTER PERKARA ${register.code}`}
         subtitle={`${register.name.toUpperCase()} - ${register.category} • Halaman ${page} dari ${totalPages} (${paginatedRecords.length} dari ${totalRows} baris)`}
         columns={fields.map((f) => ({ id: f.fieldKey, label: f.fieldLabel }))}
-        rows={paginatedRecords.map((r) => ({
-          ...r.values,
-          createdBy: r.createdBy,
-          createdAt: r.createdAt ? r.createdAt.slice(0, 10) : '',
-        }))}
+        rows={paginatedRecords.map((r) => {
+          const row: Record<string, any> = { ...r.values };
+          fields.forEach((f) => {
+            if (f.fieldType === 'boolean') {
+              row[f.fieldKey] = isCheckedValue(r.values[f.fieldKey]) ? '✓ SUDAH' : '☐ BELUM';
+            }
+          });
+          row.createdBy = r.createdBy;
+          row.createdAt = r.createdAt ? r.createdAt.slice(0, 10) : '';
+          return row;
+        })}
         filename={`Register_${register.code}_${register.name.replace(/\s+/g, '_')}_Hal${page}`}
         operatorName={currentUser?.name || 'Petugas Operator'}
       />

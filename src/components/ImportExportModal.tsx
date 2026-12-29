@@ -18,6 +18,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import { parseCheckboxValue } from '../utils/fieldValue';
 import { store, subscribeStore } from '../services/store';
 import { formatSequenceNumber } from '../utils/sequence';
 import { extractFieldValueFromRow } from '../utils/fieldMatcher';
@@ -114,6 +115,7 @@ export const ImportExportModal: React.FC = () => {
     if (!selectedRegister || fields.length === 0) return '';
     const headerRow = fields.map((f) => `"${f.fieldKey}"`).join(',');
     const sample1 = fields.map((f) => {
+      if (f.fieldType === 'boolean') return '"YA"';
       if (f.fieldKey === 'no_urut') return '""';
       if (f.fieldKey === 'tanggal' || f.fieldKey.includes('tanggal')) return '"2026-08-07"';
       if (f.fieldKey.includes('no_') || f.fieldKey.includes('lp')) return `"LP/001/VIII/2026"`;
@@ -123,6 +125,7 @@ export const ImportExportModal: React.FC = () => {
     }).join(',');
 
     const sample2 = fields.map((f) => {
+      if (f.fieldType === 'boolean') return '""';
       if (f.fieldKey === 'no_urut') return '""';
       if (f.fieldKey === 'tanggal' || f.fieldKey.includes('tanggal')) return '"2026-08-08"';
       if (f.fieldKey.includes('no_') || f.fieldKey.includes('lp')) return `"LP/002/VIII/2026"`;
@@ -156,10 +159,12 @@ export const ImportExportModal: React.FC = () => {
     if (!selectedRegister || fields.length === 0) return;
     const headers = fields.map((f) => f.fieldKey);
     const sampleRow1 = fields.map((f) => {
+      if (f.fieldType === 'boolean') return '☑';
       if (f.fieldKey === 'no_urut') return '';
       return getSampleValue(f.fieldKey, f.fieldLabel, 0);
     });
     const sampleRow2 = fields.map((f) => {
+      if (f.fieldType === 'boolean') return '☐';
       if (f.fieldKey === 'no_urut') return '';
       return getSampleValue(f.fieldKey, f.fieldLabel, 1);
     });
@@ -446,7 +451,11 @@ export const ImportExportModal: React.FC = () => {
       const autoNoUrut = formatSequenceNumber(autoSeqNum);
 
       previewFields.forEach((f) => {
-        const userProvidedVal = row[f.fieldKey] || extractFieldValueFromRow(row, f) || '';
+        const directVal = row[f.fieldKey];
+        const userProvidedVal =
+          directVal !== undefined && directVal !== null && String(directVal).trim() !== ''
+            ? directVal
+            : extractFieldValueFromRow(row, f) || '';
 
         if (f.fieldKey === 'no_urut') {
           // If user provided a custom value, format it; otherwise use auto calculated sequence!
@@ -455,6 +464,8 @@ export const ImportExportModal: React.FC = () => {
           } else {
             rowValues['no_urut'] = autoNoUrut;
           }
+        } else if (f.fieldType === 'boolean') {
+          rowValues[f.fieldKey] = parseCheckboxValue(userProvidedVal);
         } else {
           rowValues[f.fieldKey] = userProvidedVal;
         }

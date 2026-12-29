@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { X, Save, Clock, UserCheck, GitMerge, Search, Layers, Key } from 'lucide-react';
 import { RegisterField, RecordItem } from '../types';
 import { store, subscribeStore } from '../services/store';
+import { isCheckedValue } from '../utils/fieldValue';
 
 interface RecordModalProps {
   isOpen: boolean;
@@ -84,6 +85,8 @@ export const RecordModal: React.FC<RecordModalProps> = ({
         defaults[f.fieldKey] = nextSeq ? nextSeq.formatted : '001';
       } else if (f.fieldKey === 'tanggal' || f.fieldKey.includes('tanggal')) {
         defaults[f.fieldKey] = new Date().toISOString().slice(0, 10);
+      } else if (f.fieldType === 'boolean') {
+        defaults[f.fieldKey] = false;
       } else {
         defaults[f.fieldKey] = '';
       }
@@ -135,6 +138,8 @@ export const RecordModal: React.FC<RecordModalProps> = ({
           defaults[f.fieldKey] = nextSeq ? nextSeq.formatted : '001';
         } else if (f.fieldKey === 'tanggal' || f.fieldKey.includes('tanggal')) {
           defaults[f.fieldKey] = new Date().toISOString().slice(0, 10);
+        } else if (f.fieldType === 'boolean') {
+          defaults[f.fieldKey] = false;
         } else {
           defaults[f.fieldKey] = '';
         }
@@ -450,7 +455,19 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                     )}
                   </label>
 
-                  {field.fieldType === 'textarea' ? (
+                  {field.fieldType === 'boolean' ? (
+                    <label className="flex items-center gap-2.5 rounded-lg border border-gray-200 bg-gray-50/60 px-3 py-2 text-xs font-medium text-gray-700 cursor-pointer hover:bg-blue-50/50 focus-within:border-blue-500 transition select-none">
+                      <input
+                        type="checkbox"
+                        checked={isCheckedValue(val)}
+                        onChange={(e) => handleChange(field.fieldKey, e.target.checked)}
+                        className="h-4 w-4 rounded border-gray-300 text-blue-600 accent-blue-600 focus:ring-blue-500 cursor-pointer"
+                      />
+                      <span className={isCheckedValue(val) ? 'font-bold text-emerald-700' : 'text-gray-500'}>
+                        {isCheckedValue(val) ? '✓ Sudah / Ya' : 'Belum / Tidak'}
+                      </span>
+                    </label>
+                  ) : field.fieldType === 'textarea' ? (
                     <textarea
                       rows={3}
                       value={val}
