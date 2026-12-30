@@ -167,6 +167,44 @@ export const isMissingTableError = (err: any): boolean => {
   );
 };
 
+const sleepMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Error sementara (timeout DB / jaringan) yang layak dicoba ulang. */
+const isTransientError = (err: any): boolean => {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err.details || err || '').toLowerCase();
+  return (
+    code === '57014' ||
+    code === 'PGRST003' ||
+    msg.includes('statement timeout') ||
+    msg.includes('timeout') ||
+    msg.includes('failed to fetch') ||
+    msg.includes('network')
+  );
+};
+
+/**
+ * Jalankan satu halaman query dengan retry + pengecilan limit bila database
+ * lambat (statement timeout). Supabase sesekali membatalkan query berat;
+ * tanpa retry, aplikasi mengira register kosong / data hilang.
+ */
+async function fetchWithRetry<T extends { error: any }>(
+  run: (limit: number) => Promise<T>,
+  initialLimit = 1000
+): Promise<T> {
+  let limit = Math.max(50, initialLimit);
+  let last: T | null = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    last = await run(limit);
+    if (!last.error) return last;
+    if (!isTransientError(last.error)) return last;
+    limit = Math.max(100, Math.floor(limit / 2));
+    await sleepMs(400 * (attempt + 1));
+  }
+  return last as T;
+}
+
 export const isMissingFunctionError = (err: any): boolean => {
   if (!err) return false;
   const code = String(err.code || '');
@@ -851,24 +889,32 @@ export async function fetchRecordsByRegisterFromSupabase(
 
   const pageSize = 1000;
   const rows: any[] = [];
+  let lastId: string | null = null;
   try {
-    for (let from = 0; ; from += pageSize) {
-      const { data, error } = await client
-        .from('records')
-        .select(RECORD_COLUMNS)
-        .eq('register_id', registerId)
-        .is('deleted_at', null)
-        .order('created_at', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, from + pageSize - 1);
-
+    // Keyset pagination (id > lastId) memakai primary key, menghindari OFFSET
+    // dalam dan sorting besar yang bisa kena statement timeout di DB lambat.
+    for (;;) {
+      let usedLimit = pageSize;
+      const { data, error } = await fetchWithRetry(async (limit) => {
+        usedLimit = limit;
+        let query = client
+          .from('records')
+          .select(RECORD_COLUMNS)
+          .eq('register_id', registerId)
+          .is('deleted_at', null)
+          .order('id', { ascending: true })
+          .limit(limit);
+        if (lastId) query = query.gt('id', lastId);
+        return (await query) as any;
+      }, pageSize);
       if (error) {
         console.warn('Supabase fetch records by register:', errorText(error));
         return rows.length ? rows.map(mapRecord) : null;
       }
       if (!data || data.length === 0) break;
       rows.push(...data.filter(isUserRecordRow));
-      if (data.length < pageSize) break;
+      if (data.length < usedLimit) break;
+      lastId = String((data[data.length - 1] as any).id);
     }
   } catch (err) {
     console.error('Failed to fetch register records from Supabase:', err);
@@ -882,9 +928,10 @@ export async function fetchRegisterCountsFromSupabase(): Promise<Record<string, 
   const client = getSupabaseClient();
   if (!client) return null;
   try {
-    const { data, error } = await client
-      .from('v_register_stats')
-      .select('code,active_records');
+    const { data, error } = await fetchWithRetry(
+      async () => (await client.from('v_register_stats').select('code,active_records')) as any,
+      1000
+    );
     if (error || !data || data.length === 0) return null;
     const out: Record<string, number> = {};
     data.forEach((row: any) => {
@@ -906,22 +953,30 @@ export async function fetchRecordsFromSupabase(): Promise<RecordItem[] | null> {
 
   const pageSize = 1000;
   const rows: any[] = [];
+  let lastId: string | null = null;
   try {
-    for (let from = 0; ; from += pageSize) {
-      const { data, error } = await client
-        .from('records')
-        .select(RECORD_COLUMNS)
-        .order('created_at', { ascending: true })
-        .order('id', { ascending: true })
-        .range(from, from + pageSize - 1);
-
+    // Keyset pagination berbasis primary key: tiap halaman hanya scan rentang
+    // id kecil, tanpa OFFSET/sort yang berat di database yang lambat.
+    for (;;) {
+      let usedLimit = pageSize;
+      const { data, error } = await fetchWithRetry(async (limit) => {
+        usedLimit = limit;
+        let query = client
+          .from('records')
+          .select(RECORD_COLUMNS)
+          .order('id', { ascending: true })
+          .limit(limit);
+        if (lastId) query = query.gt('id', lastId);
+        return (await query) as any;
+      }, pageSize);
       if (error) {
         console.warn('Supabase fetch records:', errorText(error));
         return rows.length ? rows.map(mapRecord) : null;
       }
       if (!data || data.length === 0) break;
       rows.push(...data.filter(isUserRecordRow));
-      if (data.length < pageSize) break;
+      if (data.length < usedLimit) break;
+      lastId = String((data[data.length - 1] as any).id);
     }
   } catch (err) {
     console.error('Failed to fetch records from Supabase:', err);

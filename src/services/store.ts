@@ -1843,12 +1843,12 @@ class DataStore {
     ]);
 
     const recordsPage = db.getSchemaFeatures().recordsPage;
-    let legacyRecords: RecordItem[] | null = null;
-    if (!recordsPage) {
-      // Skema lama (tanpa RPC app_records_page): tetap muat semua records agar
-      // aplikasi berfungsi; data akan diambil per halaman setelah SQL diperbarui.
-      legacyRecords = await db.fetchRecordsFromSupabase();
-    }
+    // Jangan pernah menarik seluruh tabel records di hydrate: pada tabel besar
+    // (puluhan ribu baris) query itu bisa kena statement timeout dan membuat
+    // semua data tampak hilang. Baris dimuat lazy per register saat dibuka
+    // lewat ensureRegisterRecords/queryRecordsPage; jumlah per register
+    // diambil dari view v_register_stats.
+    const legacyRecords: RecordItem[] | null = null;
 
     this.state = {
       registers,
@@ -1864,14 +1864,13 @@ class DataStore {
       importBatches: batches ?? [],
     };
 
-    if (!recordsPage) {
-      this.allRecordsLoaded = legacyRecords !== null;
-      this.loadedRegisterIds = new Set(registers.flatMap((r) => [r.id, r.code]));
+    if (this.allRecordsLoaded) {
       this.recomputeRegisterCounts();
-      this.bumpRecordsVersion();
     } else {
-      if (this.allRecordsLoaded) this.recomputeRegisterCounts();
       this.applyViewCounts(viewCounts);
+    }
+    if (!recordsPage) {
+      this.bumpRecordsVersion();
     }
 
     const latest = this.state.records.reduce(
