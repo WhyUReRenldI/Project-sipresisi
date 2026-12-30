@@ -55,8 +55,6 @@ const LEGACY_DATA_KEYS = [
 ];
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 jam
-const POLL_INTERVAL_MS = 5_000;
-const FULL_REFRESH_MS = 60_000;
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -195,12 +193,10 @@ class DataStore {
   private state: StoreState = emptyState();
   private initialized = false;
   private initPromise: Promise<void> | null = null;
-  private pollTimer: any = null;
-  private pollTick = 0;
   private refreshTimer: any = null;
+  private countRefreshTimer: any = null;
   private realtimeOff: (() => void) | null = null;
-  private cursor: string | null = null;
-  private lastFullRefreshAt = 0;
+  private dirtyTables = new Set<db.SupabaseTable>();
   private health: db.DatabaseHealth | null = null;
   private legacySnapshot: LegacySnapshot | null = null;
   // Cache records bersifat lazy: saat awal hanya katalog (register/fields/
@@ -1873,75 +1869,132 @@ class DataStore {
       this.bumpRecordsVersion();
     }
 
-    const latest = this.state.records.reduce(
-      (acc, r) => (r.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
-      ''
-    );
-    this.cursor = latest || new Date().toISOString();
-
     this.sync.tablesReady = true;
     this.sync.lastError = null;
     this.sync.lastSyncAt = new Date().toISOString();
-    this.lastFullRefreshAt = Date.now();
     this.initialized = true;
     notifyListeners();
   }
 
-  /** Polling inkremental: hanya baris yang berubah sejak kunjungan terakhir. */
-  async pollSupabaseData(): Promise<void> {
-    if (!db.isSupabaseConfigured() || !this.sync.tablesReady) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      this.sync.online = false;
-      notifyListeners();
+  /**
+   * Terapkan perubahan realtime langsung dari payload (tanpa polling dan tanpa
+   * menarik ulang seluruh tabel). Hanya tabel katalog kecil yang diambil ulang
+   * saat berubah, sekali per burst.
+   */
+  private handleRealtimeChange(table: db.SupabaseTable, payload: any): void {
+    if (!this.sync.tablesReady) return;
+    const eventType = String(payload?.eventType || '').toUpperCase();
+
+    if (table === 'records') {
+      this.applyRealtimeRecord(eventType, payload?.new, payload?.old);
+      this.scheduleCountRefresh();
       return;
     }
 
-    this.pollTick += 1;
-    try {
-      if (Date.now() - this.lastFullRefreshAt > FULL_REFRESH_MS) {
-        await this.hydrate();
-        return;
-      }
-
-      const since = this.cursor || new Date(Date.now() - 60_000).toISOString();
-      const changed = await db.fetchRecordsSinceSupabase(since);
-
-      if (changed && changed.length > 0) {
-        const map = new Map(this.state.records.map((r) => [r.id, r]));
-        let touched = false;
-        let newest = this.cursor || '';
-
-        changed.forEach((remote) => {
-          if (remote.deletedAt) {
-            if (map.delete(remote.id)) touched = true;
-          } else {
-            map.set(remote.id, remote);
-            touched = true;
-          }
-          if (remote.updatedAt > newest) newest = remote.updatedAt;
-        });
-
-        if (touched) {
-          this.state.records = Array.from(map.values());
-          this.bumpRecordsVersion();
-          this.sync.lastSyncAt = new Date().toISOString();
-          this.sync.online = true;
-        }
-        if (newest) this.cursor = newest;
-      }
-
-      if (this.pollTick % 6 === 0) {
-        const logs = await db.fetchAuditLogsFromSupabase(500);
-        if (logs) this.state.audit = logs;
-        const counts = await db.fetchRegisterCountsFromSupabase();
-        if (counts) this.applyViewCounts(counts);
-      }
-
-      this.sync.lastError = null;
-    } catch (e) {
-      console.warn('Poll database gagal:', e);
-      this.sync.online = false;
+    if (table === 'audit_logs') {
+      this.applyRealtimeAudit(eventType, payload?.new, payload?.old);
+      return;
     }
+
+    this.dirtyTables.add(table);
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.flushDirtyTables();
+    }, 800);
+  }
+
+  private applyRealtimeRecord(eventType: string, newRow: any, oldRow: any): void {
+    const row = eventType === 'DELETE' ? oldRow : newRow;
+    const id = row?.id;
+    if (!id) return;
+
+    const registerId = row?.register_id;
+    const isRelevant =
+      this.allRecordsLoaded ||
+      (!!registerId && this.loadedRegisterIds.has(registerId)) ||
+      this.state.records.some((r) => r.id === id);
+    if (!isRelevant) return;
+
+    const map = new Map(this.state.records.map((r) => [r.id, r]));
+    if (eventType === 'DELETE' || row?.deleted_at) {
+      map.delete(id);
+    } else {
+      map.set(id, db.mapRecordRow(row));
+    }
+    this.state.records = Array.from(map.values());
+    this.bumpRecordsVersion();
+    this.sync.lastSyncAt = new Date().toISOString();
+    notifyListeners();
+  }
+
+  private applyRealtimeAudit(eventType: string, newRow: any, oldRow: any): void {
+    const id = (eventType === 'DELETE' ? oldRow?.id : newRow?.id) || '';
+    if (!id) return;
+    if (eventType === 'DELETE') {
+      this.state.audit = this.state.audit.filter((l) => l.id !== id);
+    } else if (newRow) {
+      const log = db.mapAuditLog(newRow);
+      this.state.audit = [log, ...this.state.audit.filter((l) => l.id !== id)].slice(0, 500);
+    }
+    notifyListeners();
+  }
+
+  private scheduleCountRefresh(): void {
+    if (this.countRefreshTimer) return;
+    this.countRefreshTimer = setTimeout(() => {
+      this.countRefreshTimer = null;
+      void (async () => {
+        const counts = await db.fetchRegisterCountsFromSupabase();
+        if (this.allRecordsLoaded) this.recomputeRegisterCounts();
+        else if (counts) this.applyViewCounts(counts);
+        notifyListeners();
+      })();
+    }, 1200);
+  }
+
+  private async flushDirtyTables(): Promise<void> {
+    if (this.dirtyTables.size === 0) return;
+    const tables = Array.from(this.dirtyTables);
+    this.dirtyTables.clear();
+    const jobs: Promise<void>[] = [];
+
+    for (const table of tables) {
+      if (table === 'registers') {
+        jobs.push(
+          db.fetchRegistersFromSupabase().then((data) => {
+            if (data) this.state.registers = data;
+          })
+        );
+      } else if (table === 'fields') {
+        jobs.push(
+          db.fetchFieldsFromSupabase().then((data) => {
+            if (data) this.state.fields = data;
+          })
+        );
+      } else if (table === 'users') {
+        jobs.push(
+          db.fetchUsersFromSupabase().then((data) => {
+            if (data) this.state.users = data;
+          })
+        );
+      } else if (table === 'rekap_configs' && this.health?.tables.rekap_configs) {
+        jobs.push(
+          db.fetchRekapConfigsFromSupabase().then((data) => {
+            if (data) this.state.rekap = data;
+          })
+        );
+      } else if (table === 'import_batches' && this.health?.tables.import_batches) {
+        jobs.push(
+          db.fetchImportBatchesFromSupabase(200).then((data) => {
+            if (data) this.state.importBatches = data;
+          })
+        );
+      }
+    }
+
+    await Promise.all(jobs);
+    this.sync.lastSyncAt = new Date().toISOString();
     notifyListeners();
   }
 
@@ -1951,33 +2004,18 @@ class DataStore {
     await this.hydrate();
   }
 
-  private scheduleRefresh(): void {
-    if (this.refreshTimer) clearTimeout(this.refreshTimer);
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = null;
-      void this.hydrate();
-    }, 800);
-  }
-
   private setupAutoSyncListeners(): void {
     if (typeof window === 'undefined') return;
 
-    if (!this.pollTimer) {
-      this.pollTimer = setInterval(() => void this.pollSupabaseData(), POLL_INTERVAL_MS);
-    }
-
-    const refresh = () => this.scheduleRefresh();
-    window.addEventListener('focus', refresh);
+    // Tanpa polling: perubahan data masuk lewat Supabase Realtime. Listener
+    // jaringan hanya menyegarkan ulang state saat koneksi kembali online.
     window.addEventListener('online', () => {
       this.sync.online = true;
-      refresh();
+      void this.hydrate();
     });
     window.addEventListener('offline', () => {
       this.sync.online = false;
       notifyListeners();
-    });
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') refresh();
     });
   }
 
@@ -2003,9 +2041,11 @@ class DataStore {
 
       if (!this.realtimeOff) {
         try {
-          this.realtimeOff = db.subscribeSupabaseRealtime(() => this.scheduleRefresh());
+          this.realtimeOff = db.subscribeSupabaseRealtime((table, payload) =>
+            this.handleRealtimeChange(table, payload)
+          );
         } catch (e) {
-          console.warn('Realtime tidak tersedia, memakai polling:', e);
+          console.warn('Realtime tidak tersedia; sinkron manual lewat tombol Sinkron:', e);
         }
       }
     })();

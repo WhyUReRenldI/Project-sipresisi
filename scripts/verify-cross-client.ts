@@ -89,12 +89,16 @@ async function runWriter() {
 async function runReader() {
   const { store } = await bootstrap();
 
+  // Realtime hanya menerapkan delta untuk register yang sudah dimuat (atau
+  // seluruh records); pastikan R37 termuat seperti saat buka register di UI.
+  const reg = store.getRegisterByCode('R37');
+  if (reg) await store.ensureRegisterRecords(reg.id);
+
   const findIt = () =>
     store.getAllRecords().find((r) => String(r.values?.no_surat || '') === MARKER);
 
   let appeared = false;
   for (let i = 0; i < 20 && !appeared; i++) {
-    await store.pollSupabaseData();
     appeared = Boolean(findIt());
     if (!appeared) await sleep(1500);
   }
@@ -103,7 +107,6 @@ async function runReader() {
 
   let gone = false;
   for (let i = 0; i < 20 && !gone; i++) {
-    await store.pollSupabaseData();
     gone = !findIt();
     if (!gone) await sleep(1500);
   }

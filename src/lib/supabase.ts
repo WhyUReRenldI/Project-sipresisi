@@ -1014,6 +1014,18 @@ export async function fetchRecordsSinceSupabase(sinceIso: string): Promise<Recor
 // ---------------------------------------------------------------------------
 // Audit logs
 // ---------------------------------------------------------------------------
+export const mapAuditLog = (item: any): AuditLog => ({
+  id: item.id,
+  userId: item.user_id,
+  userName: item.user_name,
+  userRole: item.user_role,
+  action: item.action,
+  registerCode: item.register_code || '',
+  recordId: item.record_id || undefined,
+  details: item.details,
+  timestamp: item.timestamp,
+});
+
 export async function fetchAuditLogsFromSupabase(limit = 500): Promise<AuditLog[] | null> {
   const client = getSupabaseClient();
   if (!client) return null;
@@ -1026,17 +1038,7 @@ export async function fetchAuditLogsFromSupabase(limit = 500): Promise<AuditLog[
     console.warn('Supabase fetch audit_logs:', errorText(error));
     return null;
   }
-  return data.map((item: any) => ({
-    id: item.id,
-    userId: item.user_id,
-    userName: item.user_name,
-    userRole: item.user_role,
-    action: item.action,
-    registerCode: item.register_code || '',
-    recordId: item.record_id || undefined,
-    details: item.details,
-    timestamp: item.timestamp,
-  }));
+  return data.map(mapAuditLog);
 }
 
 export async function upsertAuditLogToSupabase(log: AuditLog): Promise<boolean> {
@@ -1063,8 +1065,13 @@ export async function upsertAuditLogToSupabase(log: AuditLog): Promise<boolean> 
 // ---------------------------------------------------------------------------
 // Realtime
 // ---------------------------------------------------------------------------
-/** Satu channel untuk semua tabel; store yang melakukan debounce. */
-export function subscribeSupabaseRealtime(onChange: (table: SupabaseTable) => void): () => void {
+/**
+ * Satu channel untuk semua tabel. Payload perubahan ikut diteruskan agar store
+ * bisa menerapkan delta langsung tanpa menarik ulang seluruh tabel (hemat egress).
+ */
+export function subscribeSupabaseRealtime(
+  onChange: (table: SupabaseTable, payload: any) => void
+): () => void {
   const client = getSupabaseClient();
   if (!client) return () => {};
 
@@ -1073,7 +1080,7 @@ export function subscribeSupabaseRealtime(onChange: (table: SupabaseTable) => vo
     channel = channel.on(
       'postgres_changes',
       { event: '*', schema: 'public', table },
-      () => onChange(table)
+      (payload: any) => onChange(table, payload)
     );
   });
 

@@ -118,19 +118,19 @@ const readVal = () => {
 };
 check('teks tercatat', readVal() === typed, JSON.stringify(readVal()));
 
-// --- Jalur 1: polling inkremental (5 detik) --------------------------------
-await act(async () => { await store.pollSupabaseData(); await new Promise((r) => setTimeout(r, 100)); });
-check('textext bertahan setelah poll inkremental', readVal() === typed, JSON.stringify(readVal()));
+// --- Jalur 1: refresh ringan (sinkron realtime) ----------------------------
+await act(async () => { await store.refreshAll(); await new Promise((r) => setTimeout(r, 100)); });
+check('textext bertahan setelah sinkron realtime', readVal() === typed, JSON.stringify(readVal()));
 
 // --- Jalur 2: refresh penuh (hydrate) -------------------------------------
 await act(async () => { await store.refreshAll(); await new Promise((r) => setTimeout(r, 200)); });
 check('teks bertahan setelah refresh penuh', readVal() === typed, JSON.stringify(readVal()));
 
-// --- Jalur 3: tiga siklus poll berturut-turut ------------------------------
+// --- Jalur 3: tiga siklus refresh berturut-turut ---------------------------
 for (let i = 0; i < 3; i++) {
-  await act(async () => { await store.pollSupabaseData(); await new Promise((r) => setTimeout(r, 60)); });
+  await act(async () => { await store.refreshAll(); await new Promise((r) => setTimeout(r, 60)); });
 }
-check('teks bertahan setelah 3x poll', readVal() === typed, JSON.stringify(readVal()));
+check('teks bertahan setelah 3x refresh', readVal() === typed, JSON.stringify(readVal()));
 
 console.log('   (textarea juga dicek)', textarea ? 'ada' : 'tidak ada');
 

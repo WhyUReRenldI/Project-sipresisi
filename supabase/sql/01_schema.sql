@@ -221,12 +221,14 @@ declare
 begin
   foreach t in array array['records','registers','fields','users','audit_logs','rekap_configs','import_batches']
   loop
-    begin
-      execute format('alter publication supabase_realtime add table public.%I', t);
-    exception
-      when duplicate_object then null;  -- sudah terdaftar
-      when undefined_object then null;  -- publication tidak ada (non-Supabase)
-    end;
+    if to_regclass('public.' || t) is not null then
+      begin
+        execute format('alter publication supabase_realtime add table public.%I', t);
+      exception
+        when duplicate_object then null;  -- sudah terdaftar
+        when undefined_object then null;  -- publication tidak ada (non-Supabase)
+      end;
+    end if;
   end loop;
 end;
 $$;
