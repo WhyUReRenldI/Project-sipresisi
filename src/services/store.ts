@@ -1910,19 +1910,23 @@ class DataStore {
     if (!id) return;
 
     const registerId = row?.register_id;
-    const isRelevant =
+    const isCached =
       this.allRecordsLoaded ||
       (!!registerId && this.loadedRegisterIds.has(registerId)) ||
       this.state.records.some((r) => r.id === id);
-    if (!isRelevant) return;
 
-    const map = new Map(this.state.records.map((r) => [r.id, r]));
-    if (eventType === 'DELETE' || row?.deleted_at) {
-      map.delete(id);
-    } else {
-      map.set(id, db.mapRecordRow(row));
+    if (isCached) {
+      const map = new Map(this.state.records.map((r) => [r.id, r]));
+      if (eventType === 'DELETE' || row?.deleted_at) {
+        map.delete(id);
+      } else {
+        map.set(id, db.mapRecordRow(row));
+      }
+      this.state.records = Array.from(map.values());
     }
-    this.state.records = Array.from(map.values());
+
+    // Selalu naikkan versi: halaman register yang memakai paginasi server
+    // (tanpa cache records) ikut memuat ulang halaman aktifnya.
     this.bumpRecordsVersion();
     this.sync.lastSyncAt = new Date().toISOString();
     notifyListeners();
