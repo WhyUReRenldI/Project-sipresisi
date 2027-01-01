@@ -206,6 +206,11 @@ writeFileSync(
 
 // Peralihan ke Supabase Auth (lihat README-DEPLOY.md untuk urutannya).
 writeFileSync(resolve(migrationsDir, '20270102000000_auth_prepare.sql'), authPrepareText, 'utf-8');
+writeFileSync(
+  resolve(migrationsDir, '20270103000000_auth_lockdown.sql'),
+  readFileSync(resolve(here, '../supabase/sql/04_auth_lockdown.sql'), 'utf-8'),
+  'utf-8'
+);
 
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
