@@ -135,4 +135,9 @@ These permissions may have been live for some time. Locking them down does not s
 
 ## Coordination
 
-The egress work also edits `store.ts` and `supabase.ts`. Implementation should start from `main` after that work merges, or be rebased onto it.
+The egress work (`fix/supabase-egress`, not yet committed when this was written) edits `store.ts`, `supabase.ts`, `01_schema.sql` and the generated SQL copies. Implementation starts from `main` after that work merges. It affects this plan as follows:
+
+- It adds `app_rekap_page`, `app_search_records`, `app_import_edited_counts` and `app_js_trim`, granted to `anon`. They run as `security invoker`, so RLS applies to them. The lockdown still revokes them from `PUBLIC` and `anon` and grants them to `authenticated`.
+- The lockdown covers every app function in `public`, found from the database catalog rather than a fixed list, so functions added later are not missed. Its final check does the same.
+- Undoing an import becomes one `UPDATE` on `records` filtered by `import_batch_id`. The `records` update policy and the admin-only `deleted_at` trigger cover it: an admin can undo a batch, and an operator's attempt is rejected as a whole.
+- `verify:auth` adds the new functions as anon, operator and admin, plus batch undo as operator (rejected) and admin (succeeds).
