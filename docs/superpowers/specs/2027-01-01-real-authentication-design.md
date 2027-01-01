@@ -1,6 +1,6 @@
 # Real authentication for SISBINOPS: design and rollout plan
 
-Status: **waiting for approval, nothing implemented.** Based on `origin/main` at `7edf150`.
+Status: **design approved 2027-01-01, nothing implemented.** Based on `origin/main` at `7edf150`.
 Everything here comes from reading the repository. The live database has not been checked.
 
 ## The problem
@@ -101,7 +101,7 @@ Merging to `main` deploys automatically, so the order matters. The project owner
 |---|---|---|---|
 | 1 | Back up the database. In Supabase Auth, keep email login on; turn off public sign-ups and anonymous sign-ins. Add the service key to the container. | None | Undo settings |
 | 2 | Run `03_auth_prepare.sql`. It adds `auth_id`, the helpers and audit stamping, and **blocks browser changes to users and passwords**. | Login and records work. User management pauses until step 4. | Restore the old grants |
-| 3 | Review the account list, especially admins. Dry-run the migration script, fix what it reports, then run it. | None | Delete the new Auth accounts |
+| 3 | Review the account list, especially admins. Dry-run the migration script, fix what it reports, then migrate one test account, confirm it signs in, and migrate the rest. | None | Delete the new Auth accounts |
 | 4 | Merge PR 1. Test one admin and one operator: login, edit, live update, password change. | Everyone logs in once more with the same password | Redeploy the previous commit |
 | 5 | Wait at least one working day. Check who has not signed in through the new system, and replace weak or default passwords, `admin1` first. | None | Not needed |
 | 6 | Merge PR 2, then run `04_auth_lockdown.sql`. Run the anon-key check. | Tabs still on the old version need a refresh | Run the documented emergency rollback, which **reopens public access** |
@@ -115,7 +115,7 @@ If the app is rolled back after step 4, passwords changed since then return to t
 
 All tests use a local Supabase stack (Docker and the Supabase CLI are installed), never the live project.
 
-1. **First, before other work:** import a pgcrypto bcrypt hash and confirm the original password signs in. Also confirm the internal address format is accepted. If either fails, the design returns for review.
+1. **Password import: passed on 2027-01-01** against a local Supabase login server (GoTrue v2.174.0). Hashes made by this schema's `crypt(..., gen_salt('bf'))` sign in with the original password, including 3-character and non-ASCII ones. Wrong passwords and public sign-up are refused, and the internal address format is accepted. The live project's version may differ, so rollout step 3 signs in with one migrated test account first.
 2. `verify:auth` runs as anon, operator, admin, and an Auth account with no profile. It covers every table, view and function, including direct password setting, self-promotion and realtime.
 3. Run the new client against the database both before and after lockdown, since it must work in both states.
 4. Rehearse the rollout on a copy of the old schema, including rollback and a fresh install.
@@ -127,7 +127,7 @@ All tests use a local Supabase stack (Docker and the Supabase CLI are installed)
 - User management is unavailable between steps 2 and 4.
 - Full-backup restore becomes admin-only. Today the screen does not check.
 - New passwords need at least 8 characters.
-- Resetting a password does not immediately end that user's open sessions. Deleting the account does cut off access.
+- Resetting a password ends that user's sessions: they cannot be renewed, and the admin endpoints reject them at once. Direct database access can last until the current access token expires, up to 1 hour. Deleting the account cuts off access on the next request.
 
 ## Assume past exposure
 

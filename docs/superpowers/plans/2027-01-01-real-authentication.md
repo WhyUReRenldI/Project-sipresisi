@@ -108,11 +108,12 @@ $$;
 - Produces `createAdminUsersRouter(opts: { url: string; serviceKey: string }): Router`, mounted at `/api/admin/users`.
 - `POST /` and `PATCH /:id` accept `{ name, email, role, nrp?, department?, password? }` (`password` required for POST) and return `{ user: User }`. `DELETE /:id` returns `{ ok: true }`. Errors return `{ error: string }`.
 
-- [ ] **Step 1: Write failing migration checks.** Dry run writes nothing and lists duplicates (case and spaces ignored), missing hashes and admins. `--apply` exits 1 on duplicates. After applying, every hashed user signs in with the old password. A second run changes nothing. An Auth account left unlinked by an interrupted run gets linked. `--bootstrap-admin` creates `u_admin1` from `SEED_ADMIN_PASSWORD`, and refuses a password shorter than 8 characters.
+- [ ] **Step 1: Write failing migration checks.** Dry run writes nothing and lists duplicates (case and spaces ignored), missing hashes and admins. `--apply` exits 1 on duplicates. After applying, every hashed user signs in with the old password. A second run changes nothing. An Auth account left unlinked by an interrupted run gets linked. `--only <username>` migrates a single account. `--bootstrap-admin` creates `u_admin1` from `SEED_ADMIN_PASSWORD`, and refuses a password shorter than 8 characters.
 - [ ] **Step 2: Write failing endpoint checks.**
   - No token or a bad token: 401. Operator or orphan: 403. Demoted admin with an old token: 403.
   - Password of 7 characters: 400. Duplicate username: 409. Removing the last admin: 409. Unknown role: 400.
   - Create, rename and password change: the new credentials sign in and the old ones fail.
+  - Password change: the user's old session cannot refresh, and the endpoints reject its token.
   - Delete: the user's existing token gets null from `app_current_user()`.
   - Forced failure of the second write: the first write is undone.
   - Without the service key the endpoints return 503 and the rest of the app still serves.
