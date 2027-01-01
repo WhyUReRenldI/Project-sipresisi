@@ -106,10 +106,10 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
   const register = store.getRegisterByCode(registerCode);
   const fields = register ? store.getFieldsByRegisterId(register.id) : [];
   const currentUser = store.getCurrentUser();
-  const recordsVersion = store.getRecordsVersion();
+  const registerVersion = register ? store.getRegisterVersion(register.id) : 0;
 
-  // Ambil satu halaman data dari database (server-side pagination). tick ikut
-  // sebagai dependency agar halaman dimuat ulang setelah mutasi / polling.
+  // Ambil satu halaman data dari database (server-side pagination).
+  // registerVersion naik hanya bila data register INI berubah.
   useEffect(() => {
     if (!register) return;
     let cancelled = false;
@@ -144,7 +144,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [register?.id, debouncedSearch, startDate, endDate, sortMode, currentPage, pageSize, recordsVersion]);
+  }, [register?.id, debouncedSearch, startDate, endDate, sortMode, currentPage, pageSize, registerVersion]);
 
   if (!register) {
     return (
@@ -222,14 +222,21 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
     return { topRow, bottomRowFields };
   }, [fields, hasGroupHeaders]);
 
+  // Nomor urut & cek duplikat butuh indeks register; tanpa itu nomor bisa ganda.
+  const loadIndex = async () => {
+    const ok = await store.ensureRegisterIndex(register.id);
+    if (!ok) alert('Gagal memuat nomor urut dari database. Periksa koneksi lalu coba lagi.');
+    return ok;
+  };
+
   const handleCreateNew = async () => {
-    await store.ensureRegisterRecords(register.id);
+    if (!(await loadIndex())) return;
     setEditingRecord(undefined);
     setIsModalOpen(true);
   };
 
   const handleEdit = async (record: RecordItem) => {
-    await store.ensureRegisterRecords(register.id);
+    if (!(await loadIndex())) return;
     setEditingRecord(store.getRecordById(record.id) ?? record);
     setIsModalOpen(true);
   };
@@ -240,7 +247,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
 
   const handleSaveRecord = (values: Record<string, any>) => {
     if (editingRecord) {
-      store.updateRecord(editingRecord.id, values);
+      store.updateRecord(editingRecord.id, values, editingRecord);
     } else {
       store.createRecord(register.id, values);
     }

@@ -18,9 +18,11 @@ import {
   ChevronsLeft,
   ChevronsRight,
 } from 'lucide-react';
-import { store, subscribeStore } from '../services/store';
+import { store, subscribeStore, RekapPageResult } from '../services/store';
 import { PrintPreviewModal } from './PrintPreviewModal';
 import { t } from '../utils/i18n';
+
+const PRINT_LIMIT = 1_000_000;
 
 interface RekapViewProps {
   onOpenSettings: () => void;
@@ -36,7 +38,12 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
   const [, setTick] = useState(0);
-  const [loadingAllRecords, setLoadingAllRecords] = useState(() => !store.areAllRecordsLoaded());
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [result, setResult] = useState<RekapPageResult | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [printRows, setPrintRows] = useState<Array<Record<string, string>>>([]);
+  const [isPreparingPrint, setIsPreparingPrint] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeStore(() => {
@@ -45,99 +52,102 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
     return unsub;
   }, []);
 
-  // Rekap membutuhkan seluruh records lintas register; muat sekali secara lazy
-  // (tidak lagi ikut saat boot/register view).
   useEffect(() => {
-    let alive = true;
-    if (!store.areAllRecordsLoaded()) {
-      setLoadingAllRecords(true);
-      store
-        .ensureAllRecords()
-        .catch(() => {})
-        .finally(() => {
-          if (alive) setLoadingAllRecords(false);
-        });
-    }
-    return () => {
-      alive = false;
-    };
-  }, []);
+    const timer = setTimeout(() => setDebouncedSearch(searchTerm), 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
 
   // Reset ke halaman 1 setiap filter / pencarian / urutan / jumlah baris berubah
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchTerm, startDate, endDate, sortMode, pageSize]);
+  }, [debouncedSearch, startDate, endDate, sortMode, pageSize]);
 
-  const { columns, rows, maxRows } = store.getDynamicRekapMatrix();
+  const columns = store.getRekapConfigs();
+  const columnsKey = columns.map((c) => `${c.id}:${c.sourceRegisterId}:${c.sourceFieldKey}`).join('|');
+  const recordsVersion = store.getRecordsVersion();
+  const ready = store.isInitialized();
   const currentUser = store.getCurrentUser();
 
-  if (loadingAllRecords || !store.areAllRecordsLoaded()) {
+  // Rekap dihitung di database; hanya halaman yang tampil yang diunduh.
+  useEffect(() => {
+    if (!ready) return;
+    let cancelled = false;
+    setLoadError(false);
+    store
+      .queryRekapPage({
+        search: debouncedSearch,
+        startDate,
+        endDate,
+        sortMode,
+        page: currentPage,
+        pageSize,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const lastPage = Math.max(1, Math.ceil(res.total / pageSize));
+        if (currentPage > lastPage) setCurrentPage(lastPage);
+        else setResult(res);
+      })
+      .catch((err) => {
+        console.warn('Gagal memuat rekap:', err);
+        if (!cancelled) setLoadError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ready, debouncedSearch, startDate, endDate, sortMode, currentPage, pageSize, columnsKey, recordsVersion, retry]);
+
+  if (!result) {
     return (
       <div className="p-12 my-8 text-center rounded-xl border border-gray-200 bg-white max-w-7xl mx-auto">
-        <div className="mx-auto mb-3 h-7 w-7 rounded-full border-2 border-gray-200 border-t-blue-600 animate-spin" />
-        <p className="font-bold text-gray-700 text-xs">Memuat data rekapitulasi…</p>
-        <p className="text-[11px] text-gray-400 mt-1">
-          Menarik data dari seluruh register untuk menyusun matriks rekap.
-        </p>
+        {loadError ? (
+          <>
+            <p className="font-bold text-red-700 text-xs">Gagal memuat rekapitulasi dari database.</p>
+            <button
+              type="button"
+              onClick={() => setRetry((n) => n + 1)}
+              className="mt-3 px-4 py-2 border border-gray-300 bg-white rounded text-xs font-bold text-gray-800 hover:bg-gray-50"
+            >
+              Coba Lagi
+            </button>
+          </>
+        ) : (
+          <>
+            <div className="mx-auto mb-3 h-7 w-7 rounded-full border-2 border-gray-200 border-t-blue-600 animate-spin" />
+            <p className="font-bold text-gray-700 text-xs">Memuat data rekapitulasi…</p>
+          </>
+        )}
       </div>
     );
   }
 
-  // Filter rows based on search term and date range
-  const filteredRows = rows.filter((row) => {
-    // Filter rentang tanggal (dari tanggal berapa ke tanggal berapa)
-    if (startDate || endDate) {
-      const dateVal = Object.values(row).find((v) => typeof v === 'string' && /\d{4}-\d{2}-\d{2}/.test(v));
-      const rowDateStr = dateVal ? String(dateVal).substring(0, 10) : '';
-
-      if (rowDateStr) {
-        if (startDate && rowDateStr < startDate) return false;
-        if (endDate && rowDateStr > endDate) return false;
-      } else {
-        // If row has no date, exclude it when filtering by specific date range
-        return false;
-      }
-    }
-
-    if (!searchTerm) return true;
-    const q = searchTerm.toLowerCase();
-    return Object.entries(row).some(([key, val]) => {
-      if (key === '_rowIndex') return false;
-      return String(val).toLowerCase().includes(q);
-    });
-  });
-
-  // Sort rows based on selected sortMode
-  const sortedRows = [...filteredRows].sort((a, b) => {
-    if (sortMode === 'seq_asc' || sortMode === 'seq_desc') {
-      // Find sequence number or no_urut in row values
-      const valA = Object.values(a).find((v) => typeof v === 'string' && /^\d{1,6}$/.test(v)) || '0';
-      const valB = Object.values(b).find((v) => typeof v === 'string' && /^\d{1,6}$/.test(v)) || '0';
-      const numA = parseInt(String(valA), 10) || 0;
-      const numB = parseInt(String(valB), 10) || 0;
-      return sortMode === 'seq_asc' ? numA - numB : numB - numA;
-    }
-    if (sortMode === 'date_desc' || sortMode === 'date_asc') {
-      // Find date value in row values (YYYY-MM-DD)
-      const valA = Object.values(a).find((v) => typeof v === 'string' && /\d{4}-\d{2}-\d{2}/.test(v)) || '1970-01-01';
-      const valB = Object.values(b).find((v) => typeof v === 'string' && /\d{4}-\d{2}-\d{2}/.test(v)) || '1970-01-01';
-      const timeA = new Date(String(valA)).getTime() || 0;
-      const timeB = new Date(String(valB)).getTime() || 0;
-      return sortMode === 'date_desc' ? timeB - timeA : timeA - timeB;
-    }
-    return (Number(a._rowIndex) || 0) - (Number(b._rowIndex) || 0);
-  });
-
   // Pagination (10 / 20 / 50 / 100 baris per halaman)
-  const totalRows = sortedRows.length;
+  const { rows: paginatedRows, total: totalRows, maxRows } = result;
   const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
   const page = Math.min(Math.max(1, currentPage), totalPages);
   const startIndex = totalRows === 0 ? 0 : (page - 1) * pageSize;
-  const endIndex = Math.min(startIndex + pageSize, totalRows);
-  const paginatedRows = sortedRows.slice(startIndex, endIndex);
+  const endIndex = Math.min(startIndex + paginatedRows.length, totalRows);
 
-  const handleOpenPrintModal = () => {
-    setIsPrintModalOpen(true);
+  // Cetak/ekspor memakai semua baris yang lolos filter, jadi diambil saat diminta.
+  const handleOpenPrintModal = async () => {
+    setIsPreparingPrint(true);
+    try {
+      const all = await store.queryRekapPage({
+        search: searchTerm,
+        startDate,
+        endDate,
+        sortMode: 'default',
+        page: 1,
+        pageSize: PRINT_LIMIT,
+      });
+      setPrintRows(all.rows);
+      setIsPrintModalOpen(true);
+    } catch (err) {
+      console.warn('Gagal menyiapkan cetak rekap:', err);
+      alert('Gagal memuat data untuk dicetak. Coba lagi.');
+    } finally {
+      setIsPreparingPrint(false);
+    }
   };
 
   return (
@@ -172,10 +182,11 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
 
           <button
             onClick={handleOpenPrintModal}
+            disabled={isPreparingPrint}
             className="px-4 py-2 bg-[#141414] hover:bg-gray-800 text-white rounded text-xs font-bold flex items-center gap-2 transition shadow-xs"
           >
             <Printer className="h-3.5 w-3.5 text-blue-400" />
-            <span>PRINT / EXPORT DOKUMEN</span>
+            <span>{isPreparingPrint ? 'MENYIAPKAN…' : 'PRINT / EXPORT DOKUMEN'}</span>
           </button>
         </div>
       </div>
@@ -366,7 +377,7 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 font-mono text-[11px] text-gray-800">
-              {sortedRows.length === 0 ? (
+              {paginatedRows.length === 0 ? (
                 <tr>
                   <td
                     colSpan={columns.length + 1}
@@ -483,7 +494,7 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
 
         {/* Footer Technical Metadata Bar */}
         <div className="h-10 bg-gray-50 border-t border-gray-200 px-4 flex items-center justify-between text-[10px] text-gray-500 font-bold uppercase font-mono">
-          <span>Rows Rendered: {filteredRows.length} | Engine Mode: Dynamic_Extract</span>
+          <span>Rows Rendered: {totalRows} | Engine Mode: Dynamic_Extract</span>
           <div className="flex gap-2 text-gray-400">
             <span>Page {page} of {totalPages}</span>
           </div>
@@ -497,7 +508,7 @@ export const RekapView: React.FC<RekapViewProps> = ({ onOpenSettings, onSelectRe
         title="DOKUMEN REKAPITULASI DINAMIS TERPADU"
         subtitle="Laporan Hasil Ekstraksi Penanganan Perkara Terintegrasi 37 Register"
         columns={columns.map((c) => ({ id: c.id, label: c.label }))}
-        rows={filteredRows}
+        rows={printRows}
         filename={`Rekap_Dinamis_37_Register_${new Date().toISOString().slice(0, 10)}`}
         operatorName={currentUser?.name || 'Petugas Operator'}
       />

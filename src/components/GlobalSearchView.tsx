@@ -1,11 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Search, BookOpen, ArrowRight, CornerDownRight, Database, CheckCircle2, Loader2 } from 'lucide-react';
-import { store, subscribeStore } from '../services/store';
+import { store, GlobalSearchResult } from '../services/store';
 import { SearchResult } from '../types';
 
 interface GlobalSearchViewProps {
   onSelectRegisterRecord: (registerCode: string, recordId: string) => void;
 }
+
+const MAX_RESULTS = 100;
+const EMPTY_RESULT: GlobalSearchResult = { results: [], total: 0, truncated: false };
 
 export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   onSelectRegisterRecord,
@@ -15,49 +18,45 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
-  const [, setTick] = useState(0);
-  const [loadingIndex, setLoadingIndex] = useState(() => !store.areAllRecordsLoaded());
-  const recordsVersion = store.getRecordsVersion();
+  const [error, setError] = useState<string | null>(null);
+  const [search, setSearch] = useState<GlobalSearchResult>(EMPTY_RESULT);
 
-  useEffect(() => subscribeStore(() => setTick((t) => t + 1)), []);
-
-  // Global search butuh indeks semua records; dimuat lazy saat halaman dibuka.
-  useEffect(() => {
-    let alive = true;
-    if (!store.areAllRecordsLoaded()) {
-      setLoadingIndex(true);
-      store
-        .ensureAllRecords()
-        .catch(() => {})
-        .finally(() => {
-          if (alive) setLoadingIndex(false);
-        });
-    }
-    return () => {
-      alive = false;
-    };
-  }, []);
-
+  // Dicari di database; hanya hasil yang cocok yang diunduh.
   useEffect(() => {
     const trimmed = query.trim();
+    setError(null);
     if (!trimmed) {
       setDebouncedQuery('');
+      setSearch(EMPTY_RESULT);
       setIsSearching(false);
       return;
     }
+    let cancelled = false;
     setIsSearching(true);
     const timer = setTimeout(() => {
-      setDebouncedQuery(trimmed);
-      setIsSearching(false);
-    }, 250);
-    return () => clearTimeout(timer);
+      store
+        .searchGlobalRemote(trimmed, MAX_RESULTS)
+        .then((res) => {
+          if (cancelled) return;
+          setSearch(res);
+          setDebouncedQuery(trimmed);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          console.warn('Pencarian gagal:', err);
+          setSearch(EMPTY_RESULT);
+          setError('Pencarian gagal. Periksa koneksi lalu coba lagi.');
+        })
+        .finally(() => {
+          if (!cancelled) setIsSearching(false);
+        });
+    }, 400);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [query]);
 
-  const MAX_RESULTS = 100;
-  const search = useMemo(
-    () => store.searchGlobal(debouncedQuery, MAX_RESULTS),
-    [debouncedQuery, recordsVersion]
-  );
   const results = search.results;
 
   // Group search results by register code
@@ -110,10 +109,10 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
       {/* Search Stats */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-gray-500">
         <span className="flex items-center gap-2">
-          {isSearching || loadingIndex ? (
+          {isSearching ? (
             <>
               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
-              {loadingIndex ? 'Memuat indeks pencarian...' : 'Mencari...'}
+              Mencari...
             </>
           ) : (
             <>
@@ -130,13 +129,9 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
 
       {/* Results List Grouped by Register */}
       <div className="space-y-6">
-        {loadingIndex ? (
-          <div className="p-12 text-center rounded-xl border border-gray-200 bg-white">
-            <Loader2 className="mx-auto h-8 w-8 text-blue-500 animate-spin mb-2" />
-            <p className="font-bold text-gray-700 text-xs">Memuat indeks pencarian…</p>
-            <p className="text-xs text-gray-400 mt-1">
-              Menarik data dari seluruh register untuk pencarian lintas register.
-            </p>
+        {error ? (
+          <div className="p-12 text-center rounded-xl border border-red-200 bg-red-50">
+            <p className="font-bold text-red-700 text-xs">{error}</p>
           </div>
         ) : Object.keys(groupedResults).length === 0 ? (
           <div className="p-12 text-center rounded-xl border border-gray-200 bg-white">

@@ -121,7 +121,7 @@ export interface DatabaseHealth {
   features: {
     dedupColumns: boolean;
     importBatches: boolean;
-    recordsPage: boolean;
+    recordsPage: boolean; egressRpc: boolean;
   };
   error?: string;
   checkedAt: string;
@@ -140,16 +140,20 @@ const emptyStatus = (): TableStatus => ({
 let dedupColumnsSupported = false;
 let importBatchesSupported = false;
 let recordsPageSupported = false;
+let egressRpcSupported = false;
 
 export function getSchemaFeatures(): {
   dedupColumns: boolean;
   importBatches: boolean;
   recordsPage: boolean;
+  /** RPC rekap, pencarian global, dan hitungan impor di server. */
+  egressRpc: boolean;
 } {
   return {
     dedupColumns: dedupColumnsSupported,
     importBatches: importBatchesSupported,
     recordsPage: recordsPageSupported,
+    egressRpc: egressRpcSupported,
   };
 }
 
@@ -226,7 +230,7 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     missing: [...SUPABASE_TABLES],
     counts: {},
     authReady: false,
-    features: { dedupColumns: false, importBatches: false, recordsPage: false },
+    features: { dedupColumns: false, importBatches: false, recordsPage: false, egressRpc: false },
     checkedAt: new Date().toISOString(),
   };
   if (!client) return { ...base, error: 'Kredensial Supabase belum diatur.' };
@@ -242,10 +246,12 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
         dedupColumns: Boolean((data as any).dedup_columns),
         importBatches: Boolean((data as any).import_batches),
         recordsPage: Boolean((data as any).records_page_rpc),
+        egressRpc: Boolean((data as any).egress_rpc),
       };
       dedupColumnsSupported = features.dedupColumns;
       importBatchesSupported = features.importBatches;
       recordsPageSupported = features.recordsPage;
+      egressRpcSupported = features.egressRpc;
       const health: DatabaseHealth = {
         ...base,
         reachable: true,
@@ -291,10 +297,13 @@ export async function checkDatabaseHealth(): Promise<DatabaseHealth> {
     dedupColumns: !probeDedup.error,
     importBatches: tables.import_batches,
     recordsPage: !probePage.error,
+    // Hanya dilaporkan oleh app_db_status() versi baru.
+    egressRpc: false,
   };
   dedupColumnsSupported = features.dedupColumns;
   importBatchesSupported = features.importBatches;
   recordsPageSupported = features.recordsPage;
+  egressRpcSupported = features.egressRpc;
 
   const health: DatabaseHealth = {
     ...base,
@@ -856,15 +865,19 @@ export async function fetchRecordsPageFromSupabase(
   const client = getSupabaseClient();
   if (!client) return null;
   try {
-    const { data, error } = await client.rpc('app_records_page', {
-      p_register_id: params.registerId,
-      p_search: params.search?.trim() || null,
-      p_date_from: params.dateFrom || null,
-      p_date_to: params.dateTo || null,
-      p_sort: params.sort || 'seq_asc',
-      p_limit: params.limit,
-      p_offset: params.offset,
-    });
+    // Coba ulang dulu saat timeout: fallback-nya mengunduh satu register penuh.
+    const { data, error } = await fetchWithRetry(
+      async () =>
+        (await client.rpc('app_records_page', {
+          p_register_id: params.registerId,
+          p_search: params.search?.trim() || null,
+          p_date_from: params.dateFrom || null,
+          p_date_to: params.dateTo || null,
+          p_sort: params.sort || 'seq_asc',
+          p_limit: params.limit,
+          p_offset: params.offset,
+        })) as any
+    );
     if (error) {
       if (isMissingFunctionError(error)) recordsPageSupported = false;
       else console.warn('Supabase records page:', errorText(error));
@@ -921,6 +934,144 @@ export async function fetchRecordsByRegisterFromSupabase(
     return null;
   }
   return rows.map(mapRecord);
+}
+
+/**
+ * Kolom minimum per record untuk nomor urut dan deteksi duplikat. Jauh lebih
+ * kecil daripada menarik seluruh `values`.
+ */
+export async function fetchRegisterIndexFromSupabase(
+  registerId: string,
+  identityKey: string | null
+): Promise<RecordItem[] | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const columns = ['id', 'seq:values->_sequence_number', 'no_urut:values->no_urut'];
+  const safeKey = !identityKey || /^[A-Za-z0-9_]+$/.test(identityKey);
+  if (!safeKey) columns.push('values');
+  else if (identityKey) columns.push(`identity:values->${identityKey}`);
+
+  const out: RecordItem[] = [];
+  let lastId: string | null = null;
+  for (;;) {
+    let usedLimit = 1000;
+    const { data, error } = await fetchWithRetry(async (limit) => {
+      usedLimit = limit;
+      let query = client
+        .from('records')
+        .select(columns.join(','))
+        .eq('register_id', registerId)
+        .is('deleted_at', null)
+        .order('id', { ascending: true })
+        .limit(limit);
+      if (lastId) query = query.gt('id', lastId);
+      return (await query) as any;
+    });
+    // Indeks separuh jalan berbahaya (nomor ganda), jadi gagal = null.
+    if (error || !data) {
+      console.warn('Supabase fetch register index:', errorText(error));
+      return null;
+    }
+    data.forEach((row: any) => {
+      const values: Record<string, any> = row.values || {};
+      if (!row.values) {
+        if (row.seq !== null) values._sequence_number = row.seq;
+        if (row.no_urut !== null) values.no_urut = row.no_urut;
+        if (identityKey && row.identity !== null) values[identityKey] = row.identity;
+      }
+      out.push({ id: row.id, registerId, values, createdBy: '', createdAt: '', updatedBy: '', updatedAt: '' });
+    });
+    if (data.length < usedLimit) return out;
+    lastId = String(data[data.length - 1].id);
+  }
+}
+
+export interface RekapPageParams {
+  columns: RekapColumnConfig[];
+  search?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  sort?: string;
+  limit: number;
+  offset: number;
+}
+
+const rpcOrThrow = async (fn: string, args: Record<string, any>): Promise<any> => {
+  const client = getSupabaseClient();
+  if (!client) throw new Error('Database belum terhubung.');
+  const { data, error } = await fetchWithRetry(async () => (await client.rpc(fn, args)) as any);
+  if (error) {
+    if (isMissingFunctionError(error)) egressRpcSupported = false;
+    throw new Error(errorText(error));
+  }
+  return data;
+};
+
+/** Satu halaman matriks rekap, dihitung di database. */
+export async function fetchRekapPageFromSupabase(
+  p: RekapPageParams
+): Promise<{ rows: Array<Record<string, string>>; total: number; maxRows: number }> {
+  const data = await rpcOrThrow('app_rekap_page', {
+    p_columns: p.columns.map((c) => ({ id: c.id, r: c.sourceRegisterId, f: c.sourceFieldKey })),
+    p_search: p.search || null,
+    p_date_from: p.dateFrom || null,
+    p_date_to: p.dateTo || null,
+    p_sort: p.sort || 'default',
+    p_limit: p.limit,
+    p_offset: p.offset,
+  });
+  return { rows: data?.rows || [], total: Number(data?.total) || 0, maxRows: Number(data?.max_rows) || 0 };
+}
+
+export interface SearchHit {
+  id: string;
+  register_id: string;
+  field_key: string;
+  value: string;
+}
+
+/** Pencarian lintas register di database. */
+export async function searchRecordsInSupabase(
+  query: string,
+  limit: number
+): Promise<{ hits: SearchHit[]; records: Record<string, Record<string, any>>; total: number }> {
+  const data = await rpcOrThrow('app_search_records', { p_query: query, p_limit: limit });
+  return { hits: data?.hits || [], records: data?.records || {}, total: Number(data?.total) || 0 };
+}
+
+/** Jumlah data yang sudah diedit per batch impor. */
+export async function fetchImportEditedCounts(): Promise<Record<string, number>> {
+  return (await rpcOrThrow('app_import_edited_counts', {})) || {};
+}
+
+/** Jumlah data satu batch yang diubah setelah `sinceIso` (tanpa mengunduh baris). */
+export async function countEditedInBatch(batchId: string, sinceIso: string): Promise<number | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { count, error } = await client
+    .from('records')
+    .select('id', { count: 'exact' })
+    .eq('import_batch_id', batchId)
+    .is('deleted_at', null)
+    .gt('updated_at', sinceIso)
+    .limit(1);
+  return error ? null : count ?? 0;
+}
+
+/** Soft-delete seluruh data aktif satu batch langsung di database. */
+export async function softDeleteBatchInSupabase(batchId: string, userName: string): Promise<number | null> {
+  const client = getSupabaseClient();
+  if (!client) return null;
+  const { count, error } = await client
+    .from('records')
+    .update({ deleted_at: new Date().toISOString(), updated_by: userName }, { count: 'exact' })
+    .eq('import_batch_id', batchId)
+    .is('deleted_at', null);
+  if (error) {
+    console.warn('Supabase undo batch:', errorText(error));
+    return null;
+  }
+  return count ?? 0;
 }
 
 /** Jumlah record aktif per register (view v_register_stats, satu request ringan). */
@@ -981,32 +1132,6 @@ export async function fetchRecordsFromSupabase(): Promise<RecordItem[] | null> {
   } catch (err) {
     console.error('Failed to fetch records from Supabase:', err);
     return null;
-  }
-  return rows.map(mapRecord);
-}
-
-/** Ambil record yang berubah setelah `sinceIso` (polling ringan). */
-export async function fetchRecordsSinceSupabase(sinceIso: string): Promise<RecordItem[] | null> {
-  const client = getSupabaseClient();
-  if (!client) return null;
-
-  const pageSize = 1000;
-  const rows: any[] = [];
-  for (let from = 0; ; from += pageSize) {
-    const { data, error } = await client
-      .from('records')
-      .select(RECORD_COLUMNS)
-      .gt('updated_at', sinceIso)
-      .order('updated_at', { ascending: true })
-      .order('id', { ascending: true })
-      .range(from, from + pageSize - 1);
-    if (error) {
-      console.warn('Supabase fetch records since:', errorText(error));
-      return rows.length ? rows.map(mapRecord) : null;
-    }
-    if (!data || data.length === 0) break;
-    rows.push(...data.filter(isUserRecordRow));
-    if (data.length < pageSize) break;
   }
   return rows.map(mapRecord);
 }

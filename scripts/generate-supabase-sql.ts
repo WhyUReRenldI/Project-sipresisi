@@ -194,6 +194,16 @@ writeFileSync(
   'utf-8'
 );
 
+// Database yang sudah berjalan tidak menjalankan ulang init_schema, jadi blok
+// RPC hemat egress juga diterbitkan sebagai migrasi sendiri (cukup tempel ini).
+const egressBlock = schemaText.match(/-- >>> EGRESS-RPC[\s\S]*-- <<< EGRESS-RPC\n/);
+if (!egressBlock) throw new Error('Penanda EGRESS-RPC tidak ditemukan di 01_schema.sql');
+writeFileSync(
+  resolve(migrationsDir, '20270101000000_egress_rpc.sql'),
+  `${egressBlock[0]}\n-- Minta PostgREST memuat ulang daftar fungsi.\nnotify pgrst, 'reload schema';\n`,
+  'utf-8'
+);
+
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
   `✓ ${outPath} + install.sql + supabase/migrations/*.sql + src/lib/sqlText.ts\n  ${INITIAL_REGISTERS.length} registers, ${INITIAL_FIELDS.length} fields, ` +

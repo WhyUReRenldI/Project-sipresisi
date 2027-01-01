@@ -53,14 +53,6 @@ export const ImportExportModal: React.FC = () => {
     return subscribeStore(() => setTick((t) => t + 1));
   }, []);
 
-  // Import/export membutuhkan seluruh records (deteksi duplikat, backup JSON,
-  // riwayat batch). Dimuat lazy saat halaman ini dibuka.
-  useEffect(() => {
-    if (!store.areAllRecordsLoaded()) {
-      void store.ensureAllRecords();
-    }
-  }, []);
-
   const recordsVersion = store.getRecordsVersion();
 
   const selectedRegister = store.getRegisterByCode(selectedRegCode);
@@ -71,12 +63,27 @@ export const ImportExportModal: React.FC = () => {
   const previewRegister = store.getRegisterByCode(previewRegCode);
   const previewFields = previewRegister ? store.getFieldsByRegisterId(previewRegister.id) : [];
 
+  // Deteksi duplikat hanya butuh nomor identitas register tujuan, jadi cukup
+  // memuat indeks ringannya setelah file dibaca.
+  const [indexState, setIndexState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  useEffect(() => {
+    if (!previewData || !previewRegister) return;
+    let cancelled = false;
+    setIndexState('loading');
+    void store.ensureRegisterIndex(previewRegister.id, true).then((ok) => {
+      if (!cancelled) setIndexState(ok ? 'ready' : 'error');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewData, previewRegister?.id]);
+
   // Analisis duplikat calon data impor (per nomor identitas register).
   const duplicateAnalysis = useMemo(() => {
-    if (!previewData || !previewRegister) return null;
-    const existing = store.getRecords(previewRegister.id);
+    if (!previewData || !previewRegister || indexState !== 'ready') return null;
+    const existing = store.getIndexedRecords(previewRegister.id);
     return analyzeDuplicateRows(previewFields, existing, previewData);
-  }, [previewData, previewRegCode, previewFields.length, recordsVersion]);
+  }, [previewData, previewRegCode, previewFields.length, recordsVersion, indexState]);
 
   const previewIdentityKey = previewRegister ? getIdentityFieldKey(previewFields) : null;
   const previewDuplicateIndexes = useMemo(() => {
@@ -103,6 +110,18 @@ export const ImportExportModal: React.FC = () => {
   const [copiedCSV, setCopiedCSV] = useState(false);
   const currentUser = store.getCurrentUser();
   const importBatches = store.getImportBatches();
+  const batchesKey = importBatches.map((b) => `${b.id}:${b.status}`).join('|');
+  const [editedCounts, setEditedCounts] = useState<Record<string, number>>({});
+  useEffect(() => {
+    if (!batchesKey) return;
+    let cancelled = false;
+    void store.fetchImportEditedCounts().then((counts) => {
+      if (!cancelled) setEditedCounts(counts);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [batchesKey]);
   const schemaHealth = store.getDatabaseHealth();
   const batchFeatureReady = schemaHealth?.features?.importBatches ?? false;
 
@@ -414,6 +433,14 @@ export const ImportExportModal: React.FC = () => {
 
   const handleConfirmImport = async () => {
     if (!previewData || !previewRegister || isImporting) return;
+    if (indexState !== 'ready') {
+      alert(
+        indexState === 'error'
+          ? 'Gagal memeriksa data yang sudah ada di database. Unggah ulang file untuk mencoba lagi.'
+          : 'Masih memeriksa duplikat di database. Coba lagi sebentar.'
+      );
+      return;
+    }
 
     // Check critical errors
     const criticalErrors = validationIssues.filter((i) => i.severity === 'error');
@@ -505,9 +532,11 @@ export const ImportExportModal: React.FC = () => {
 
   const handleUndoBatch = async (batch: ImportBatch) => {
     if (undoingBatchId) return;
-    const edited = store.getImportBatchEditedCount(batch.id);
+    const edited = await store.fetchImportBatchEditedCount(batch.id);
     const editedWarning =
-      edited > 0
+      edited === null
+        ? '\n\nPERHATIAN: jumlah data yang sudah diedit manual tidak bisa diperiksa. Data yang sudah diedit ikut terhapus.'
+        : edited > 0
         ? `\n\nPERHATIAN: ${edited} data dari batch ini sudah diedit manual setelah import. Semua data batch (termasuk yang sudah diedit) akan dihapus dari daftar aktif.`
         : '';
     const msg =
@@ -1086,7 +1115,7 @@ export const ImportExportModal: React.FC = () => {
           <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
             {importBatches.map((batch) => {
               const isActive = batch.status !== 'UNDONE';
-              const editedCount = store.getImportBatchEditedCount(batch.id);
+              const editedCount = editedCounts[batch.id] || 0;
               const when = batch.createdAt
                 ? new Date(batch.createdAt).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })
                 : '-';

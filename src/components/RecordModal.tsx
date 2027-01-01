@@ -14,6 +14,8 @@ interface RecordModalProps {
   registerCode: string;
 }
 
+const REF_LIMIT = 50;
+
 export const RecordModal: React.FC<RecordModalProps> = ({
   isOpen,
   onClose,
@@ -25,19 +27,17 @@ export const RecordModal: React.FC<RecordModalProps> = ({
 }) => {
   const currentUser = store.getCurrentUser();
   const [, setTick] = useState(0);
-  const recordsVersion = store.getRecordsVersion();
 
   React.useEffect(() => {
     if (!isOpen) return;
     return subscribeStore(() => setTick((t) => t + 1));
   }, [isOpen]);
 
-  // Cache record dimuat lazy: pastikan register aktif & register referensi
-  // sudah termuat agar nomor urut berikutnya dan daftar relasi akurat.
+  // Indeks ringan register aktif: dasar nomor urut berikutnya & cek duplikat.
   React.useEffect(() => {
     if (!isOpen) return;
     const reg = store.getRegisterByCode(registerCode);
-    if (reg) void store.ensureRegisterRecords(reg.id);
+    if (reg) void store.ensureRegisterIndex(reg.id);
   }, [isOpen, registerCode]);
 
   const currentFormattedTime = new Date().toLocaleString('id-ID', {
@@ -65,13 +65,37 @@ export const RecordModal: React.FC<RecordModalProps> = ({
 
   const [searchWord, setSearchWord] = useState<string>('');
 
-  // Cache record dimuat lazy: pastikan register referensi sudah termuat agar
-  // daftar relasi & nomor identitasnya tampil akurat.
+  // Daftar rujukan dicari di server, maksimal REF_LIMIT baris per pencarian.
+  const [refOptions, setRefOptions] = useState<RecordItem[]>([]);
+  const [refTotal, setRefTotal] = useState(0);
   React.useEffect(() => {
-    if (!isOpen || !refRegisterCode) return;
+    if (!isOpen || registerCode === 'B1' || !refRegisterCode) return;
     const src = store.getRegisterByCode(refRegisterCode);
-    if (src) void store.ensureRegisterRecords(src.id);
-  }, [isOpen, refRegisterCode]);
+    if (!src) return;
+    let cancelled = false;
+    const timer = setTimeout(
+      () => {
+        store
+          .queryRecordsPage({
+            registerId: src.id,
+            search: searchWord,
+            page: 1,
+            pageSize: REF_LIMIT,
+          })
+          .then((res) => {
+            if (cancelled) return;
+            setRefOptions(res.rows);
+            setRefTotal(res.total);
+          })
+          .catch((err) => console.warn('Gagal memuat daftar rujukan:', err));
+      },
+      searchWord ? 300 : 0
+    );
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isOpen, registerCode, refRegisterCode, searchWord]);
 
   const [formValues, setFormValues] = useState<Record<string, any>>(() => {
     if (initialRecord) return { ...initialRecord.values };
@@ -157,34 +181,13 @@ export const RecordModal: React.FC<RecordModalProps> = ({
     return store.getRegisters().filter((r) => r.isActive);
   }, [isOpen]);
 
-  // Fetch candidate parent records for selected refRegisterCode (fresh from store whenever modal opens or refRegisterCode changes)
-  const candidateParentRecords = useMemo(() => {
-    if (!isOpen || !refRegisterCode) return [];
-    const sourceReg = store.getRegisterByCode(refRegisterCode);
-    if (!sourceReg) return [];
-    return store.getRecords(sourceReg.id);
-  }, [refRegisterCode, isOpen, initialRecord, recordsVersion]);
-
-  // Filter parent records by search word (search by word feature!)
-  const filteredParentRecords = useMemo(() => {
-    if (!searchWord || searchWord.trim() === '') return candidateParentRecords;
-    const sw = searchWord.toLowerCase().trim();
-    return candidateParentRecords.filter((rec) => {
-      const summary = store.getRecordKeySummary(rec);
-      if (summary.label.toLowerCase().includes(sw)) return true;
-      return Object.values(rec.values).some(
-        (v) => typeof v === 'string' && v.toLowerCase().includes(sw)
-      );
-    });
-  }, [candidateParentRecords, searchWord]);
-
   const handleSelectRefRecord = (selectedId: string) => {
     setRefRecordId(selectedId);
     if (!selectedId) {
       setRefKeyValue('');
       return;
     }
-    const targetRec = candidateParentRecords.find((r) => r.id === selectedId);
+    const targetRec = refOptions.find((r) => r.id === selectedId);
     if (targetRec) {
       const summary = store.getRecordKeySummary(targetRec);
       setRefKeyValue(summary.keyVal);
@@ -312,6 +315,8 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                   value={refRegisterCode}
                   onChange={(e) => {
                     setRefRegisterCode(e.target.value);
+                    setRefOptions([]);
+                    setRefTotal(0);
                     setRefRecordId('');
                     setRefKeyValue('');
                     setSearchWord('');
@@ -368,8 +373,11 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                     onChange={(e) => handleSelectRefRecord(e.target.value)}
                     className="w-full rounded-lg border border-indigo-300 bg-white px-2.5 py-2 text-xs font-bold text-indigo-950 focus:border-indigo-600 focus:outline-none shadow-2xs font-mono"
                   >
-                    <option value="">-- Pilih Record Rujukan ({filteredParentRecords.length} Data) --</option>
-                    {filteredParentRecords.map((r) => {
+                    <option value="">-- Pilih Record Rujukan ({refTotal} Data) --</option>
+                    {refRecordId && !refOptions.some((r) => r.id === refRecordId) && (
+                      <option value={refRecordId}>[{refKeyValue || refRecordId}]</option>
+                    )}
+                    {refOptions.map((r) => {
                       const summary = store.getRecordKeySummary(r);
                       return (
                         <option key={r.id} value={r.id}>
@@ -378,6 +386,11 @@ export const RecordModal: React.FC<RecordModalProps> = ({
                       );
                     })}
                   </select>
+                  {refTotal > refOptions.length && (
+                    <p className="text-[10px] text-gray-500 font-sans">
+                      Menampilkan {refOptions.length} dari {refTotal} data. Ketik kata kunci untuk mempersempit.
+                    </p>
+                  )}
                 </div>
               </div>
             </div>

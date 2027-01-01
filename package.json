@@ -11,7 +11,8 @@
     "lint": "tsc --noEmit",
     "db:sql": "tsx scripts/generate-supabase-sql.ts",
     "verify:sync": "tsx scripts/verify-sync.ts",
-    "verify:cross": "tsx scripts/verify-cross-client.ts"
+    "verify:cross": "tsx scripts/verify-cross-client.ts",
+    "verify:egress": "tsx scripts/verify-egress.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

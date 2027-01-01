@@ -12,6 +12,7 @@ import {
 import { INITIAL_FIELDS, INITIAL_REKAP_CONFIGS } from '../data/initialData';
 import { formatSequenceNumber } from '../utils/sequence';
 import { analyzeDuplicateRows, getDedupKey, getIdentityFieldKey } from '../utils/dedup';
+import { filterAndSortRekapRows, RekapRowsFilter } from '../utils/rekapRows';
 import * as db from '../lib/supabase';
 import {
   importLegacySnapshotToSupabase,
@@ -53,6 +54,12 @@ const LEGACY_DATA_KEYS = [
   'app_tomb_rekap_v1',
   'app_tomb_users_v1',
 ];
+
+/** Jeda pengelompokan perubahan realtime sebelum halaman dimuat ulang. */
+const REALTIME_FIRST_DELAY_MS = 1_500;
+const REALTIME_MIN_INTERVAL_MS = 5_000;
+/** Lama gema realtime dari tulisan sendiri ditunggu untuk diabaikan. */
+const OWN_ECHO_TTL_MS = 60_000;
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 jam
 
@@ -154,6 +161,32 @@ export interface RecordsPageResult {
   source: 'server' | 'local';
 }
 
+export interface RekapPageQuery extends RekapRowsFilter {
+  /** 1-based */
+  page: number;
+  pageSize: number;
+}
+
+export interface RekapPageResult {
+  rows: Array<Record<string, string>>;
+  total: number;
+  /** Jumlah baris rekap sebelum filter. */
+  maxRows: number;
+  source: 'server' | 'local';
+}
+
+export interface GlobalSearchResult {
+  results: SearchResult[];
+  total: number;
+  truncated: boolean;
+}
+
+interface RegisterIndex {
+  identityKey: string | null;
+  stale: boolean;
+  rows: Map<string, RecordItem>;
+}
+
 interface StoreState {
   users: User[];
   registers: Register[];
@@ -194,7 +227,13 @@ class DataStore {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private refreshTimer: any = null;
-  private countRefreshTimer: any = null;
+  private recordFlushTimer: any = null;
+  private lastRecordFlushAt = 0;
+  /** Perubahan realtime yang belum diterapkan (null = dihapus). */
+  private pendingRecords = new Map<string, { registerId: string; record: RecordItem | null }>();
+  /** Register yang berubah selama tab tersembunyi. */
+  private changedRegisters = new Set<string>();
+  private ownEchoes = new Map<string, number>();
   private realtimeOff: (() => void) | null = null;
   private dirtyTables = new Set<db.SupabaseTable>();
   private health: db.DatabaseHealth | null = null;
@@ -208,8 +247,15 @@ class DataStore {
   private allRecordsLoaded = false;
   private allRecordsPromise: Promise<void> | null = null;
   private registerCounts: Record<string, number> = {};
-  /** Naik setiap cache records berubah; dipakai UI untuk memuat ulang halaman. */
+  /** Indeks ringan per register: nomor urut + nomor identitas saja. */
+  private registerIndexes = new Map<string, RegisterIndex>();
+  private indexPromises = new Map<string, Promise<boolean>>();
+  private indexLate = new Map<string, Map<string, RecordItem | null>>();
+  /** Naik setiap data record berubah. */
   private recordsVersion = 0;
+  /** Versi per register: halaman register hanya memuat ulang miliknya. */
+  private registerVersions = new Map<string, number>();
+  private registersEpoch = 0;
   private sync: SyncState = {
     configured: db.isSupabaseConfigured(),
     online: false,
@@ -764,6 +810,103 @@ class DataStore {
     this.recordsVersion += 1;
   }
 
+  /** Naik hanya bila data register ini berubah di database. */
+  getRegisterVersion(registerId: string): number {
+    return this.registersEpoch + (this.registerVersions.get(registerId) || 0);
+  }
+
+  private touchRegister(registerId: string): void {
+    this.registerVersions.set(registerId, (this.registerVersions.get(registerId) || 0) + 1);
+    this.bumpRecordsVersion();
+  }
+
+  /**
+   * Panggil saat menulis record. Halaman dimuat ulang setelah tulisan sampai di
+   * database, dan gema realtime-nya tidak memicu muat ulang kedua.
+   */
+  private trackWrite(registerId: string, ids: string[], write: Promise<boolean>): Promise<boolean> {
+    const expires = Date.now() + OWN_ECHO_TTL_MS;
+    ids.forEach((id) => this.ownEchoes.set(id, expires));
+    this.bumpRecordsVersion();
+    // Tanpa RPC halaman, tabel dibaca dari cache yang sudah diperbarui.
+    if (!db.getSchemaFeatures().recordsPage) this.touchRegister(registerId);
+    return write.then((ok) => {
+      if (!ok) ids.forEach((id) => this.ownEchoes.delete(id));
+      this.touchRegister(registerId);
+      notifyListeners();
+      return ok;
+    });
+  }
+
+  /** Record untuk nomor urut & duplikat: cache penuh bila ada, selain itu indeks. */
+  private lightRecords(registerId: string): RecordItem[] {
+    if (this.isRegisterRecordsLoaded(registerId)) {
+      return this.state.records.filter((r) => r.registerId === registerId && !r.deletedAt);
+    }
+    return Array.from(this.registerIndexes.get(registerId)?.rows.values() ?? []);
+  }
+
+  /** Isi indeks register (nomor urut + identitas); panggil ensureRegisterIndex dulu. */
+  getIndexedRecords(registerId: string): RecordItem[] {
+    return this.lightRecords(registerId);
+  }
+
+  /** Terapkan record baru/berubah (atau hapus) ke cache yang sedang dipakai. */
+  private applyToCache(changes: Map<string, { registerId: string; record: RecordItem | null }>): void {
+    const cached = new Map<string, RecordItem | null>();
+    changes.forEach(({ registerId, record }, id) => {
+      this.indexLate.get(registerId)?.set(id, record);
+      const index = this.registerIndexes.get(registerId);
+      if (index) {
+        if (record) index.rows.set(id, record);
+        else index.rows.delete(id);
+      }
+      if (this.isRegisterRecordsLoaded(registerId)) cached.set(id, record);
+    });
+    if (cached.size === 0) return;
+    const next = this.state.records
+      .filter((r) => cached.get(r.id) !== null)
+      .map((r) => {
+        const changed = cached.get(r.id);
+        cached.delete(r.id);
+        return changed ?? r;
+      });
+    const added = Array.from(cached.values()).filter((r): r is RecordItem => !!r);
+    this.state.records = [...added, ...next];
+  }
+
+  /**
+   * Muat indeks ringan satu register (nomor urut + nomor identitas), dipakai
+   * form input/edit dan impor. Mengembalikan false bila gagal dimuat.
+   */
+  async ensureRegisterIndex(registerId: string, fresh = false): Promise<boolean> {
+    if (this.isRegisterRecordsLoaded(registerId)) return true;
+    const identityKey = getIdentityFieldKey(this.getFieldsByRegisterId(registerId));
+    const current = this.registerIndexes.get(registerId);
+    if (!fresh && current && !current.stale && current.identityKey === identityKey) return true;
+    const inflight = this.indexPromises.get(registerId);
+    if (inflight) return inflight;
+
+    const task = (async () => {
+      // Dipasang lebih dulu agar perubahan yang masuk selama unduhan tercatat.
+      const late = new Map<string, RecordItem | null>();
+      this.indexLate.set(registerId, late);
+      const rows = await db.fetchRegisterIndexFromSupabase(registerId, identityKey);
+      this.indexLate.delete(registerId);
+      if (!rows) return false;
+      const map = new Map(rows.map((r) => [r.id, r]));
+      late.forEach((record, id) => (record ? map.set(id, record) : map.delete(id)));
+      this.registerIndexes.set(registerId, { identityKey, stale: false, rows: map });
+      this.bumpRecordsVersion();
+      notifyListeners();
+      return true;
+    })().finally(() => {
+      this.indexPromises.delete(registerId);
+    });
+    this.indexPromises.set(registerId, task);
+    return task;
+  }
+
   /** Apakah record satu register sudah ada di cache memori. */
   isRegisterRecordsLoaded(registerId: string): boolean {
     return this.allRecordsLoaded || this.loadedRegisterIds.has(registerId);
@@ -810,7 +953,7 @@ class DataStore {
     this.registerCounts = counts;
   }
 
-  /** Muat semua record satu register ke cache (untuk edit/relasi/dedup). */
+  /** Muat semua record satu register ke cache (fallback tanpa RPC halaman). */
   async ensureRegisterRecords(registerId: string): Promise<void> {
     if (this.isRegisterRecordsLoaded(registerId)) return;
     const inflight = this.registerLoadPromises.get(registerId);
@@ -835,7 +978,7 @@ class DataStore {
     return task;
   }
 
-  /** Muat semua record semua register (dipakai Rekap, Global Search, Import/Export). */
+  /** Muat semua record semua register. Mahal: hanya backup dan fallback tanpa RPC. */
   async ensureAllRecords(): Promise<void> {
     if (this.allRecordsLoaded) return;
     if (this.allRecordsPromise) return this.allRecordsPromise;
@@ -946,9 +1089,7 @@ class DataStore {
   }
 
   getRegisterNextSequenceNumber(registerId: string): { nextNum: number; formatted: string } {
-    const active = this.state.records.filter(
-      (r) => r.registerId === registerId && !r.deletedAt
-    );
+    const active = this.lightRecords(registerId);
     const used = new Set<number>();
     let minVal = Infinity;
 
@@ -978,9 +1119,7 @@ class DataStore {
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
 
-    const activeRegRecords = this.state.records.filter(
-      (r) => r.registerId === registerId && !r.deletedAt
-    );
+    const activeRegRecords = this.lightRecords(registerId);
 
     const existingNoUruts = new Set<string>();
     const existingSeqNums = new Set<number>();
@@ -1047,10 +1186,9 @@ class DataStore {
       _synced: true,
     };
 
-    this.state.records = [newRecord, ...this.state.records];
+    this.applyToCache(new Map([[newRecord.id, { registerId, record: newRecord }]]));
     this.registerCounts[registerId] = (this.registerCounts[registerId] || 0) + 1;
-    this.bumpRecordsVersion();
-    void db.upsertRecordToSupabase(newRecord).then((ok) => {
+    void this.trackWrite(registerId, [newRecord.id], db.upsertRecordToSupabase(newRecord)).then((ok) => {
       if (!ok) this.failAndReload('Gagal menyimpan data ke database.');
     });
 
@@ -1081,6 +1219,16 @@ class DataStore {
       return { success: true, count: 0, skipped: 0, message: 'Tidak ada baris untuk diimpor.' };
     }
 
+    // Tanpa indeks, duplikat tidak terdeteksi; lebih aman batal daripada ganda.
+    if (!(await this.ensureRegisterIndex(registerId))) {
+      return {
+        success: false,
+        count: 0,
+        skipped: 0,
+        message: 'Gagal memeriksa data yang sudah ada di database. Belum ada data yang diimpor, silakan coba lagi.',
+      };
+    }
+
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
@@ -1088,9 +1236,7 @@ class DataStore {
     const reg = this.getRegisters().find((r) => r.id === registerId) || this.getRegisterByCode(registerId);
     const regFields = this.getFieldsByRegisterId(registerId);
     const identityFieldKey = getIdentityFieldKey(regFields);
-    const existingActive = this.state.records.filter(
-      (r) => r.registerId === registerId && !r.deletedAt
-    );
+    const existingActive = this.lightRecords(registerId);
 
     const analysis = analyzeDuplicateRows(regFields, existingActive, rowsValues);
     const duplicateIndexes = new Set<number>([
@@ -1156,11 +1302,14 @@ class DataStore {
     });
 
     // Tampilkan optimistis di UI, lalu kirim batch ke database dan tunggu hasil.
-    this.state.records = [...newRecords, ...this.state.records];
-    this.bumpRecordsVersion();
+    this.applyToCache(new Map(newRecords.map((r) => [r.id, { registerId, record: r }])));
     notifyListeners();
 
-    const ok = await db.upsertRecordsToSupabase(newRecords, onProgress);
+    const ok = await this.trackWrite(
+      registerId,
+      newRecords.map((r) => r.id),
+      db.upsertRecordsToSupabase(newRecords, onProgress)
+    );
     if (!ok) {
       this.failAndReload('Gagal menyimpan data impor ke database.');
       return {
@@ -1224,13 +1373,23 @@ class DataStore {
     );
   }
 
-  getImportBatchEditedCount(batchId: string): number {
-    return this.state.records.filter((r) => {
-      if (r.importBatchId !== batchId || r.deletedAt) return false;
-      return (
-        new Date(r.updatedAt).getTime() - new Date(r.createdAt).getTime() > 60_000
-      );
-    }).length;
+  /** Hitungan edit per batch untuk label riwayat (kosong bila RPC belum ada). */
+  async fetchImportEditedCounts(): Promise<Record<string, number>> {
+    if (!db.getSchemaFeatures().egressRpc) return {};
+    try {
+      return await db.fetchImportEditedCounts();
+    } catch (e) {
+      console.warn('Gagal memuat hitungan edit impor:', e);
+      return {};
+    }
+  }
+
+  /** Hitungan edit satu batch; null bila gagal diperiksa. */
+  async fetchImportBatchEditedCount(batchId: string): Promise<number | null> {
+    const batch = this.state.importBatches.find((b) => b.id === batchId);
+    if (!batch) return null;
+    const since = new Date(new Date(batch.createdAt).getTime() + 60_000).toISOString();
+    return db.countEditedInBatch(batchId, since);
   }
 
   /** Batalkan (soft-delete) seluruh record hasil satu batch impor. */
@@ -1256,41 +1415,9 @@ class DataStore {
     }
 
     const now = new Date().toISOString();
-    const targets = this.state.records.filter(
-      (r) => r.importBatchId === batchId && !r.deletedAt
-    );
-    if (targets.length === 0) {
-      const markedOk = await db.markImportBatchUndoneInSupabase(batchId, user.name);
-      if (markedOk) {
-        this.state.importBatches = this.state.importBatches.map((b) =>
-          b.id === batchId ? { ...b, status: 'UNDONE', undoneBy: user.name, undoneAt: now } : b
-        );
-        notifyListeners();
-      }
-      return {
-        success: markedOk,
-        count: 0,
-        message: markedOk
-          ? 'Tidak ada data aktif dari batch ini; status batch ditandai dibatalkan.'
-          : 'Gagal menandai batch dibatalkan di database.',
-      };
-    }
-
-    const targetIds = new Set(targets.map((r) => r.id));
-    const deletedRecords: RecordItem[] = targets.map((r) => ({
-      ...r,
-      deletedAt: now,
-      updatedAt: now,
-      updatedBy: user.name,
-      _synced: true,
-    }));
-
-    this.state.records = this.state.records.filter((r) => !targetIds.has(r.id));
-    this.bumpRecordsVersion();
-    notifyListeners();
-
-    const ok = await db.upsertRecordsToSupabase(deletedRecords);
-    if (!ok) {
+    // Dihapus langsung di database; tidak perlu mengunduh isi batch.
+    const count = await db.softDeleteBatchInSupabase(batchId, user.name);
+    if (count === null) {
       this.failAndReload('Gagal membatalkan data impor di database.');
       return {
         success: false,
@@ -1298,6 +1425,10 @@ class DataStore {
         message: 'Gagal membatalkan import di database. Data dimuat ulang dari pusat data.',
       };
     }
+
+    this.state.records = this.state.records.filter((r) => r.importBatchId !== batchId);
+    this.markIndexesStale();
+    this.touchRegister(batch.registerId);
 
     const markedOk = await db.markImportBatchUndoneInSupabase(batchId, user.name);
     this.state.importBatches = this.state.importBatches.map((b) =>
@@ -1310,26 +1441,29 @@ class DataStore {
       'DELETE',
       batch.registerCode || batch.registerId,
       batchId,
-      `Membatalkan import ${targets.length} data (batch ${batchId}, file ${batch.fileName || '-'}) pada ${batch.registerCode || batch.registerId}`
+      `Membatalkan import ${count} data (batch ${batchId}, file ${batch.fileName || '-'}) pada ${batch.registerCode || batch.registerId}`
     );
     await this.hydrate();
     return {
       success: markedOk,
-      count: targets.length,
+      count,
       message: markedOk
-        ? `Import dibatalkan: ${targets.length} data dihapus dari daftar aktif.`
+        ? `Import dibatalkan: ${count} data dihapus dari daftar aktif.`
         : `Data berhasil dihapus, tetapi status batch gagal ditandai di database.`,
     };
   }
 
-  updateRecord(recordId: string, values: Record<string, any>): RecordItem | undefined {
-    const idx = this.state.records.findIndex((r) => r.id === recordId);
-    if (idx === -1) return undefined;
+  updateRecord(
+    recordId: string,
+    values: Record<string, any>,
+    recordHint?: RecordItem
+  ): RecordItem | undefined {
+    const oldRec = this.state.records.find((r) => r.id === recordId) ?? recordHint;
+    if (!oldRec) return undefined;
 
     const user = this.getCurrentUser();
     const userName = user ? user.name : 'Sistem Operator';
     const now = new Date().toISOString();
-    const oldRec = this.state.records[idx];
     if (oldRec.deletedAt) return undefined;
 
     // Nomor urut tidak berubah saat edit.
@@ -1349,12 +1483,8 @@ class DataStore {
     const newDedupKey = getDedupKey(regFields, { ...oldRec.values, ...values });
     const dedupConflict =
       newDedupKey !== null &&
-      this.state.records.some(
-        (r) =>
-          r.id !== recordId &&
-          r.registerId === oldRec.registerId &&
-          !r.deletedAt &&
-          getDedupKey(regFields, r.values) === newDedupKey
+      this.lightRecords(oldRec.registerId).some(
+        (r) => r.id !== recordId && getDedupKey(regFields, r.values) === newDedupKey
       );
 
     const updatedRecord: RecordItem = {
@@ -1377,9 +1507,14 @@ class DataStore {
       _synced: true,
     };
 
-    this.state.records = this.state.records.map((r, i) => (i === idx ? updatedRecord : r));
-    this.bumpRecordsVersion();
-    void db.upsertRecordToSupabase(updatedRecord).then((ok) => {
+    this.applyToCache(
+      new Map([[recordId, { registerId: oldRec.registerId, record: updatedRecord }]])
+    );
+    void this.trackWrite(
+      oldRec.registerId,
+      [recordId],
+      db.upsertRecordToSupabase(updatedRecord)
+    ).then((ok) => {
       if (!ok) this.failAndReload('Gagal menyimpan perubahan ke database.');
     });
 
@@ -1413,16 +1548,18 @@ class DataStore {
       _synced: true,
     };
 
-    this.state.records = this.state.records.filter(
-      (r) => String(r.id) !== String(recordId)
+    this.applyToCache(
+      new Map([[targetRec.id, { registerId: targetRec.registerId, record: null }]])
     );
     this.registerCounts[targetRec.registerId] = Math.max(
       0,
       (this.registerCounts[targetRec.registerId] || 1) - 1
     );
-    this.bumpRecordsVersion();
-
-    void db.upsertRecordToSupabase(marked).then((ok) => {
+    void this.trackWrite(
+      targetRec.registerId,
+      [targetRec.id],
+      db.upsertRecordToSupabase(marked)
+    ).then((ok) => {
       if (!ok) this.failAndReload('Gagal menghapus data di database.');
     });
 
@@ -1486,6 +1623,38 @@ class DataStore {
     return INITIAL_REKAP_CONFIGS;
   }
 
+  /** Satu halaman rekap: dihitung di database, atau di browser bila RPC belum ada. */
+  async queryRekapPage(q: RekapPageQuery): Promise<RekapPageResult> {
+    const columns = this.getRekapConfigs();
+    if (columns.length === 0) return { rows: [], total: 0, maxRows: 0, source: 'local' };
+    const offset = (Math.max(1, q.page) - 1) * q.pageSize;
+
+    if (db.getSchemaFeatures().egressRpc) {
+      const res = await db.fetchRekapPageFromSupabase({
+        columns,
+        search: q.search,
+        dateFrom: q.startDate,
+        dateTo: q.endDate,
+        sort: q.sortMode,
+        limit: q.pageSize,
+        offset,
+      });
+      return { ...res, source: 'server' };
+    }
+
+    await this.ensureAllRecords();
+    if (!this.allRecordsLoaded) throw new Error('Data belum bisa dimuat dari database.');
+    const matrix = this.getDynamicRekapMatrix();
+    const rows = filterAndSortRekapRows(matrix.rows, q);
+    return {
+      rows: rows.slice(offset, offset + q.pageSize),
+      total: rows.length,
+      maxRows: matrix.maxRows,
+      source: 'local',
+    };
+  }
+
+  /** Susun matriks rekap dari cache. Dipakai bila RPC app_rekap_page belum ada. */
   getDynamicRekapMatrix(): {
     columns: RekapColumnConfig[];
     rows: Array<Record<string, string>>;
@@ -1672,10 +1841,33 @@ class DataStore {
   // -------------------------------------------------------------------------
   // Search & audit
   // -------------------------------------------------------------------------
-  searchGlobal(
-    query: string,
-    limit = 100
-  ): { results: SearchResult[]; total: number; truncated: boolean } {
+  /** Pencarian global di database, atau di browser bila RPC belum ada. */
+  async searchGlobalRemote(query: string, limit = 100): Promise<GlobalSearchResult> {
+    if (!query.trim()) return { results: [], total: 0, truncated: false };
+    if (!db.getSchemaFeatures().egressRpc) {
+      await this.ensureAllRecords();
+      if (!this.allRecordsLoaded) throw new Error('Data belum bisa dimuat dari database.');
+      return this.searchGlobal(query, limit);
+    }
+
+    const { hits, records, total } = await db.searchRecordsInSupabase(query, limit);
+    const labels = new Map(this.state.fields.map((f) => [`${f.registerId}|${f.fieldKey}`, f.fieldLabel]));
+    const results = hits.map((h) => {
+      const reg = this.getRegisterByCode(h.register_id);
+      return {
+        registerCode: reg?.code || h.register_id,
+        registerName: reg?.name || h.register_id,
+        recordId: h.id,
+        fieldKey: h.field_key,
+        fieldLabel: labels.get(`${h.register_id}|${h.field_key}`) || h.field_key,
+        value: h.value,
+        recordValues: records[h.id] || {},
+      };
+    });
+    return { results, total, truncated: total > results.length };
+  }
+
+  searchGlobal(query: string, limit = 100): GlobalSearchResult {
     const q = query.trim().toLowerCase();
     if (!q) return { results: [], total: 0, truncated: false };
 
@@ -1780,6 +1972,7 @@ class DataStore {
 
   private failAndReload(message: string): void {
     this.sync.lastError = message;
+    this.markIndexesStale();
     notifyListeners();
     void this.hydrate();
   }
@@ -1886,8 +2079,7 @@ class DataStore {
     const eventType = String(payload?.eventType || '').toUpperCase();
 
     if (table === 'records') {
-      this.applyRealtimeRecord(eventType, payload?.new, payload?.old);
-      this.scheduleCountRefresh();
+      this.queueRealtimeRecord(eventType, payload?.new, payload?.old);
       return;
     }
 
@@ -1904,32 +2096,61 @@ class DataStore {
     }, 800);
   }
 
-  private applyRealtimeRecord(eventType: string, newRow: any, oldRow: any): void {
+  /**
+   * Kumpulkan perubahan record. Impor ribuan baris mengirim satu event per
+   * baris; tanpa pengelompokan setiap event memuat ulang halaman semua orang.
+   */
+  private queueRealtimeRecord(eventType: string, newRow: any, oldRow: any): void {
     const row = eventType === 'DELETE' ? oldRow : newRow;
     const id = row?.id;
     if (!id) return;
+    const removed = eventType === 'DELETE' || !!row.deleted_at;
+    const registerId = String(row.register_id || '');
 
-    const registerId = row?.register_id;
-    const isCached =
-      this.allRecordsLoaded ||
-      (!!registerId && this.loadedRegisterIds.has(registerId)) ||
-      this.state.records.some((r) => r.id === id);
+    const ownUntil = this.ownEchoes.get(id);
+    this.ownEchoes.delete(id);
+    const isOwn = ownUntil !== undefined && ownUntil > Date.now();
 
-    if (isCached) {
-      const map = new Map(this.state.records.map((r) => [r.id, r]));
-      if (eventType === 'DELETE' || row?.deleted_at) {
-        map.delete(id);
-      } else {
-        map.set(id, db.mapRecordRow(row));
-      }
-      this.state.records = Array.from(map.values());
+    this.pendingRecords.set(id, { registerId, record: removed ? null : db.mapRecordRow(row) });
+    if (!isOwn) this.changedRegisters.add(registerId);
+
+    if (this.recordFlushTimer) return;
+    const sinceLast = Date.now() - this.lastRecordFlushAt;
+    this.recordFlushTimer = setTimeout(
+      () => this.flushRealtimeRecords(),
+      Math.max(REALTIME_FIRST_DELAY_MS, REALTIME_MIN_INTERVAL_MS - sinceLast)
+    );
+  }
+
+  private flushRealtimeRecords(): void {
+    this.recordFlushTimer = null;
+    this.lastRecordFlushAt = Date.now();
+    if (this.pendingRecords.size > 0) {
+      this.applyToCache(this.pendingRecords);
+      this.pendingRecords = new Map();
+      this.sync.lastSyncAt = new Date().toISOString();
     }
+    this.ownEchoes.forEach((until, id) => {
+      if (until <= Date.now()) this.ownEchoes.delete(id);
+    });
 
-    // Selalu naikkan versi: halaman register yang memakai paginasi server
-    // (tanpa cache records) ikut memuat ulang halaman aktifnya.
-    this.bumpRecordsVersion();
-    this.sync.lastSyncAt = new Date().toISOString();
+    // Tab di latar belakang tidak menarik data; dikejar saat dibuka lagi.
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.changedRegisters.size === 0) return;
+    this.changedRegisters.forEach((registerId) => this.touchRegister(registerId));
+    this.changedRegisters.clear();
     notifyListeners();
+    void this.refreshCounts();
+  }
+
+  private handleVisible(): void {
+    if (this.changedRegisters.size > 0 && !this.recordFlushTimer) this.flushRealtimeRecords();
+  }
+
+  private markIndexesStale(): void {
+    this.registerIndexes.forEach((index) => {
+      index.stale = true;
+    });
   }
 
   private applyRealtimeAudit(eventType: string, newRow: any, oldRow: any): void {
@@ -1944,17 +2165,13 @@ class DataStore {
     notifyListeners();
   }
 
-  private scheduleCountRefresh(): void {
-    if (this.countRefreshTimer) return;
-    this.countRefreshTimer = setTimeout(() => {
-      this.countRefreshTimer = null;
-      void (async () => {
-        const counts = await db.fetchRegisterCountsFromSupabase();
-        if (this.allRecordsLoaded) this.recomputeRegisterCounts();
-        else if (counts) this.applyViewCounts(counts);
-        notifyListeners();
-      })();
-    }, 1200);
+  private async refreshCounts(): Promise<void> {
+    if (this.allRecordsLoaded) {
+      this.recomputeRegisterCounts();
+    } else {
+      this.applyViewCounts(await db.fetchRegisterCountsFromSupabase());
+    }
+    notifyListeners();
   }
 
   private async flushDirtyTables(): Promise<void> {
@@ -2006,6 +2223,11 @@ class DataStore {
   async refreshAll(): Promise<void> {
     if (!db.isSupabaseConfigured()) return;
     await this.hydrate();
+    // Perubahan bisa terlewat selama terputus: muat ulang halaman yang terbuka.
+    this.markIndexesStale();
+    this.registersEpoch += 1;
+    this.bumpRecordsVersion();
+    notifyListeners();
   }
 
   private setupAutoSyncListeners(): void {
@@ -2015,7 +2237,10 @@ class DataStore {
     // jaringan hanya menyegarkan ulang state saat koneksi kembali online.
     window.addEventListener('online', () => {
       this.sync.online = true;
-      void this.hydrate();
+      void this.refreshAll();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.handleVisible();
     });
     window.addEventListener('offline', () => {
       this.sync.online = false;
@@ -2118,6 +2343,7 @@ class DataStore {
     this.state = emptyState();
     this.loadedRegisterIds = new Set();
     this.registerLoadPromises.clear();
+    this.registerIndexes.clear();
     this.allRecordsLoaded = false;
     this.allRecordsPromise = null;
     this.registerCounts = {};

@@ -51,6 +51,14 @@ Ordering is safe in both directions: before the SQL runs the app logs in
 through the legacy `password` column; after it runs, `app_login` verifies a
 bcrypt hash and the plaintext column no longer exists.
 
+### Existing database: egress update
+
+Databases that are already running only need
+`supabase/migrations/20270101000000_egress_rpc.sql` (paste it in the SQL
+Editor, or run `supabase db push`). It only adds functions; no data is changed.
+Until it runs, the app still works, but Rekap and Global Search fall back to
+downloading every record.
+
 ### Option B — Supabase CLI (`supabase db push`)
 
 The same schema + catalog also live in `supabase/migrations/`, so the CLI
@@ -61,7 +69,7 @@ supabase link --project-ref <project-ref>
 supabase db push            # CLI >= 2 memakai proyek yang di-link; versi lama: --remote
 ```
 
-Both migration files are idempotent and identical to `01_schema.sql` /
+The first two migration files are idempotent and identical to `01_schema.sql` /
 `02_seed_catalog.sql`, so re-running is safe on a database that already has
 them. If the CLI complains about Docker / `127.0.0.1:54322`, it is trying the
 local stack — that is why the linked project needs `--linked` (v2) or
@@ -75,6 +83,11 @@ npm run db:sql
 ```
 
 ## Verification
+
+`npm run verify:egress` checks, without a database, that bursts of realtime
+changes do not trigger repeated downloads.
+`scripts/verify-egress-sql.ts` compares the Rekap/search SQL with the browser
+logic; it writes test data, so it only accepts a localhost PostgREST.
 
 ```bash
 # read/write round-trip against the real database (creates and deletes one
