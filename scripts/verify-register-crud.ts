@@ -4,12 +4,12 @@
  * HANYA memakai satu id sintetis (ZZVERIFY) dan menghapusnya di akhir.
  * Tidak pernah menyentuh register/data produksi.
  *
- * Jalankan: npx tsx scripts/verify-register-crud.ts
+ * Jalankan (akun ADMIN):
+ *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-register-crud.ts   (hanya localhost)
  */
+import { signedInHeaders, verifyEnv } from './verify-login';
 
-const SUPABASE_URL = 'https://hnwmeukrxevvasvayvqu.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_0DEqoqHhoKPcvz83aX-E4Q_lAFXrPAH';
-const headers = { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` };
+const { url: SUPABASE_URL, key: SUPABASE_KEY, login, password } = verifyEnv({ writes: true });
 const TEST_ID = 'ZZVERIFY';
 
 (globalThis as any).window = globalThis;
@@ -35,6 +35,12 @@ const TEST_ID = 'ZZVERIFY';
 globalThis.WebSocket = (await import('ws')).WebSocket as any;
 
 const db = await import('../src/lib/supabase');
+const signedIn = await db.signIn(login, password);
+if (!signedIn.ok) {
+  console.error(`BERHENTI: login gagal: ${signedIn.error}`);
+  process.exit(1);
+}
+const headers = await signedInHeaders();
 
 let failures = 0;
 function check(name: string, ok: boolean, extra = '') {

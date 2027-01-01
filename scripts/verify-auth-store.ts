@@ -195,6 +195,21 @@ u = await s.updateUser(admin.id, { password: 'sandi-admin-baru' });
 const mine = await s.addUser({ name: 'Lagi', email: 'lagi', role: 'USER', password: 'sandi-lagi' });
 check('admin mengganti password sendiri: tetap bisa bekerja', u.ok && s.isAuthenticated() && mine.ok, mine.error);
 
+// --- Pemulihan backup hanya untuk admin ----------------------------------------
+const backup = { registers: [{ ...s.getRegisterByCode('B1'), name: 'Dari Backup' }] };
+let restored = await s.restoreBackup(backup);
+check('admin bisa memulihkan backup', restored.success && sql(`select name from public.registers where id='B1'`) === 'Dari Backup', restored.message);
+await s.logout();
+await s.login(operator.login, operator.password);
+await ready(s);
+requests = [];
+restored = await s.restoreBackup({ registers: [{ ...s.getRegisterByCode('B1'), name: 'Operator' }] });
+check('operator tidak bisa memulihkan backup',
+  !restored.success && restored.message === 'Hanya ADMIN yang dapat memulihkan backup.' && dataRequests().length === 0, restored.message);
+await s.logout();
+await s.login(admin.login, 'sandi-admin-baru');
+await ready(s);
+
 // --- Import: riwayat batch tetap tercatat -------------------------------------
 const batchOk = await db.insertImportBatchToSupabase({
   id: 'b_uji', registerId: 'B1', rowCount: 1, skippedCount: 0, createdAt: new Date().toISOString(), status: 'ACTIVE',

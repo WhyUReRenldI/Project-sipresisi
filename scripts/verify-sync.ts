@@ -5,8 +5,10 @@
  * - Tidak menyentuh baris milik pengguna.
  *
  * Jalankan:
- *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... npx tsx scripts/verify-sync.ts
+ *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-sync.ts   (hanya localhost)
  */
+import { signedInHeaders, signInStore, verifyEnv } from './verify-login';
+
 class MemoryStorage {
   private map = new Map<string, string>();
   getItem(k: string) {
@@ -29,13 +31,7 @@ class MemoryStorage {
   }
 }
 
-const URL_ = process.env.VITE_SUPABASE_URL || '';
-const KEY_ = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-if (!URL_ || !KEY_) {
-  console.log('SKIP: set VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY.');
-  process.exit(0);
-}
+const { url: URL_, key: KEY_ } = verifyEnv({ writes: true });
 
 // supabase-js butuh WebSocket untuk realtime; Node < 22 belum punya bawaan.
 try {
@@ -65,11 +61,7 @@ Object.defineProperty(globalThis, 'navigator', {
 };
 (globalThis as any).window.__APP_ENV__ = (globalThis as any).__APP_ENV__;
 
-const headers = {
-  apikey: KEY_,
-  Authorization: `Bearer ${KEY_}`,
-  'Content-Type': 'application/json',
-};
+let headers: Record<string, string> = {};
 
 let failures = 0;
 function check(name: string, ok: boolean, extra = '') {
@@ -98,20 +90,8 @@ async function dbRecordCount(registerId: string): Promise<number> {
 async function main() {
   const { store } = await import('../src/services/store');
 
-  // Sesi admin sintetis: menguji jalur CRUD tanpa menyimpan password.
-  storage.setItem(
-    'app_session_v2',
-    JSON.stringify({
-      userId: 'u_admin1',
-      name: 'Verifikasi Otomatis',
-      email: 'admin1',
-      role: 'ADMIN',
-      token: 'verify',
-      expiresAt: Date.now() + 60 * 60 * 1000,
-    })
-  );
-
-  await store.initSupabaseSync();
+  await signInStore(store);
+  headers = await signedInHeaders();
 
   const health = store.getDatabaseHealth();
   check('Database terbaca', Boolean(health?.reachable), health?.error || '');
@@ -129,7 +109,7 @@ async function main() {
     users.every((u) => !('password' in (u as any)))
   );
   check('Flag auth lama sudah dihapus', storage.getItem('app_data_is_auth_v4') === null);
-  check('Sesi hanya menyimpan identitas', !storage.getItem('app_session_v2')!.includes('password'));
+  check('Sesi hanya menyimpan identitas', !storage.getItem('app_session_v3')!.includes('password'));
   check(
     'Tidak ada data register di localStorage',
     storage.getItem('app_data_records_v3') === null &&
@@ -140,6 +120,8 @@ async function main() {
 
   // ---------- CREATE ----------
   const marker = `ZZVERIFY-${Date.now()}`;
+  // Seperti membuka register di layar: barisnya baru disimpan di memori setelah dimuat.
+  await store.ensureRegisterRecords('R37');
   const before = await dbRecordCount('R37');
   const created = store.createRecord('R37', {
     no_surat: marker,

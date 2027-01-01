@@ -2,13 +2,13 @@
  * Reproduksi realistis: timer polling asli (5 detik) berjalan sementara
  * user mengetik karakter demi karakter.
  *
- * Jalankan: npx tsx scripts/verify-modal-timer.tsx
+ * Jalankan: VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-modal-timer.tsx
  */
 
 import { JSDOM } from 'jsdom';
+import { signInStore, verifyEnv } from './verify-login';
 
-const SUPABASE_URL = 'https://hnwmeukrxevvasvayvqu.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_0DEqoqHhoKPcvz83aX-E4Q_lAFXrPAH';
+const { url: SUPABASE_URL, key: SUPABASE_KEY } = verifyEnv({ writes: false });
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
   url: 'https://sipresisi.test/',
@@ -50,17 +50,8 @@ function check(name: string, ok: boolean, extra = '') {
   if (!ok) failures++;
 }
 
-const admin = (await fetch(
-  `${SUPABASE_URL}/rest/v1/users?select=id,name,email,role&role=eq.ADMIN&limit=1`,
-  { headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` } }
-).then((r) => r.json()))[0];
-
-dom.window.localStorage.setItem(
-  'app_session_v2',
-  JSON.stringify({ userId: admin.id, name: admin.name, email: admin.email, role: admin.role, expiresAt: Date.now() + 3600_000 })
-);
-
-await store.initSupabaseSync(); // memulai timer polling 5 detik yang asli
+(globalThis as any).localStorage = dom.window.localStorage;
+await signInStore(store);
 
 const container = document.getElementById('root')!;
 const root = createRoot(container);

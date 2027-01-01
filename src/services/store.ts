@@ -1455,7 +1455,7 @@ class DataStore {
   /** Batalkan (soft-delete) seluruh record hasil satu batch impor. */
   async undoImportBatch(batchId: string): Promise<{ success: boolean; count: number; message: string }> {
     const user = this.getCurrentUser();
-    if (!user || String(user.role).toUpperCase() !== 'ADMIN') {
+    if (!user || !this.isAdmin()) {
       return { success: false, count: 0, message: 'Hanya ADMIN yang dapat membatalkan import.' };
     }
 
@@ -1595,7 +1595,7 @@ class DataStore {
     if (!targetRec) return false;
 
     const user = this.getCurrentUser();
-    if (!user || String(user.role).toUpperCase() !== 'ADMIN') return false;
+    if (!user || !this.isAdmin()) return false;
 
     // Hapus = tandai deleted_at di database (bukan hapus fisik), supaya semua
     // perangkat melihat perubahan yang sama saat menarik data berikutnya.
@@ -2405,6 +2405,9 @@ class DataStore {
     records?: RecordItem[];
     rekapConfigs?: RekapColumnConfig[];
   }): Promise<{ success: boolean; message: string }> {
+    if (!this.isAdmin()) {
+      return { success: false, message: 'Hanya ADMIN yang dapat memulihkan backup.' };
+    }
     if (!db.isSupabaseConfigured()) {
       return { success: false, message: 'Database belum terhubung.' };
     }

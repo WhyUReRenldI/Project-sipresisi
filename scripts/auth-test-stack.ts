@@ -69,7 +69,13 @@ export async function ensureStack(): Promise<typeof stack> {
   return stack;
 }
 
-const psqlArgs = (query: string) => [stack.dbUrl, '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', query];
+/** Tanpa alamat, psql diam-diam memakai Postgres bawaan komputer ini. */
+const dbUrl = (): string => {
+  if (!stack.dbUrl) throw new Error('Panggil ensureStack() lebih dulu.');
+  return stack.dbUrl;
+};
+
+const psqlArgs = (query: string) => [dbUrl(), '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', query];
 
 /** Jalankan SQL sebagai pemilik database. Melempar error bila gagal. */
 export const sql = (query: string): string =>
@@ -81,7 +87,7 @@ export const sqlAsync = async (query: string): Promise<string> =>
 
 /** Jalankan satu skrip SQL utuh, seperti menempelnya di SQL Editor. */
 export const runSqlText = (text: string): void => {
-  execFileSync('psql', [stack.dbUrl, '-v', 'ON_ERROR_STOP=1', '-q', '-f', '-'], {
+  execFileSync('psql', [dbUrl(), '-v', 'ON_ERROR_STOP=1', '-q', '-f', '-'], {
     input: text,
     stdio: ['pipe', 'ignore', 'pipe'],
     env: { ...process.env, PGOPTIONS: '-c client_min_messages=warning' },

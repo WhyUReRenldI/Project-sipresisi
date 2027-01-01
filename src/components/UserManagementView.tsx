@@ -6,7 +6,7 @@ import { User } from '../types';
 export const UserManagementView: React.FC = () => {
   const users = store.getUsers();
   const currentUser = store.getCurrentUser();
-  const isAdmin = currentUser.role === 'ADMIN';
+  const isAdmin = currentUser?.role === 'ADMIN';
 
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [isCreating, setIsCreating] = useState(false);
@@ -29,6 +29,7 @@ export const UserManagementView: React.FC = () => {
   });
 
   const startEditUser = (user: User) => {
+    setFormError(null);
     setEditingUser(user);
     setIsCreating(false);
     setFormData({
@@ -43,6 +44,7 @@ export const UserManagementView: React.FC = () => {
   };
 
   const startCreateUser = () => {
+    setFormError(null);
     setEditingUser(null);
     setIsCreating(true);
     setFormData({
@@ -58,59 +60,72 @@ export const UserManagementView: React.FC = () => {
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
-  const handleSaveUser = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formData.password.trim()) {
-      if (isCreating) {
-        alert('Password wajib diisi untuk akun baru (minimal 3 karakter).');
-        return;
-      }
-      if (formData.password.length > 0 && formData.password.trim().length < 3) {
-        alert('Password minimal 3 karakter.');
-        return;
-      }
-    }
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
-    if (editingUser) {
-      store.updateUser(editingUser.id, {
-        name: formData.name,
-        email: formData.email,
-        ...(formData.password.trim() ? { password: formData.password.trim() } : {}),
-        role: formData.role,
-        department: formData.department,
-        nrp: formData.nrp,
-      });
-      setFeedbackMsg(
-        `Berhasil memperbarui data${formData.password.trim() ? ' & password' : ''} untuk user "${formData.name}".`
-      );
-      setTimeout(() => setFeedbackMsg(null), 3000);
-    } else if (isCreating) {
-      store.addUser({
-        name: formData.name,
-        email: formData.email,
-        password: formData.password.trim(),
-        role: formData.role,
-        department: formData.department,
-        nrp: formData.nrp,
-      });
-      setFeedbackMsg(`Berhasil membuat akun user baru "${formData.name}".`);
-      setTimeout(() => setFeedbackMsg(null), 3000);
-    }
+  const showFeedback = (message: string) => {
+    setFeedbackMsg(message);
+    setTimeout(() => setFeedbackMsg(null), 3000);
+  };
+
+  const closeForm = () => {
     setEditingUser(null);
     setIsCreating(false);
+    setFormError(null);
+  };
+
+  // Form baru ditutup setelah server memastikan perubahan tersimpan.
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const password = formData.password.trim();
+    if (password ? password.length < 8 : isCreating) {
+      setFormError('Password minimal 8 karakter.');
+      return;
+    }
+
+    const payload = { ...formData, password: password || undefined };
+    setFormError(null);
+    setIsSaving(true);
+    const result = editingUser
+      ? await store.updateUser(editingUser.id, payload)
+      : await store.addUser(payload);
+    setIsSaving(false);
+    if (!result.ok) {
+      setFormError(result.error || 'Gagal menyimpan. Coba lagi.');
+      return;
+    }
+    showFeedback(
+      editingUser
+        ? `Berhasil memperbarui data${password ? ' & password' : ''} untuk user "${formData.name}".`
+        : `Berhasil membuat akun user baru "${formData.name}".`
+    );
+    closeForm();
   };
 
   const handleDeleteUser = (userId: string, name: string) => {
+    setFormError(null);
     setDeleteTarget({ id: userId, name });
   };
 
-  const confirmDeleteUser = () => {
+  const confirmDeleteUser = async () => {
     if (!deleteTarget) return;
-    store.deleteUser(deleteTarget.id);
-    setFeedbackMsg(`Akun "${deleteTarget.name}" telah dihapus.`);
+    setFormError(null);
+    setIsSaving(true);
+    const result = await store.deleteUser(deleteTarget.id);
+    setIsSaving(false);
+    if (!result.ok) {
+      setFormError(result.error || 'Gagal menghapus. Coba lagi.');
+      return;
+    }
+    showFeedback(`Akun "${deleteTarget.name}" telah dihapus.`);
     setDeleteTarget(null);
-    setTimeout(() => setFeedbackMsg(null), 3000);
   };
+
+  const errorBox = formError && (
+    <p role="alert" className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
+      {formError}
+    </p>
+  );
 
   return (
     <div className="p-6 space-y-6 max-w-5xl mx-auto font-sans relative">
@@ -159,7 +174,7 @@ export const UserManagementView: React.FC = () => {
       {/* Users List Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {users.map((u) => {
-          const isActive = currentUser.id === u.id;
+          const isActive = currentUser?.id === u.id;
 
           return (
             <div
@@ -262,10 +277,7 @@ export const UserManagementView: React.FC = () => {
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl border border-gray-200 shadow-2xl max-w-lg w-full p-6 space-y-5 relative animate-in fade-in zoom-in duration-200">
             <button
-              onClick={() => {
-                setEditingUser(null);
-                setIsCreating(false);
-              }}
+              onClick={closeForm}
               className="absolute top-4 right-4 text-gray-400 hover:text-gray-700 p-1"
             >
               <X className="h-5 w-5" />
@@ -325,7 +337,7 @@ export const UserManagementView: React.FC = () => {
                     required={isCreating}
                     value={formData.password}
                     onChange={(e) => setFormData({ ...formData, password: e.target.value })}
-                    placeholder={isCreating ? 'Minimal 3 karakter' : 'Kosongkan bila tidak diubah'}
+                    placeholder={isCreating ? 'Minimal 8 karakter' : 'Kosongkan bila tidak diubah'}
                     className="w-full bg-gray-50 border border-gray-300 rounded-lg px-3 py-2 text-gray-900 focus:bg-white focus:border-blue-500 focus:outline-none font-mono"
                   />
                   <p className="mt-1 text-[10px] text-gray-500">
@@ -378,22 +390,23 @@ export const UserManagementView: React.FC = () => {
                 />
               </div>
 
+              {errorBox}
+
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-gray-100">
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingUser(null);
-                    setIsCreating(false);
-                  }}
+                  onClick={closeForm}
+                  disabled={isSaving}
                   className="px-4 py-2 border border-gray-300 bg-white text-gray-700 rounded-lg font-bold hover:bg-gray-50"
                 >
                   BATAL
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold shadow-md"
+                  disabled={isSaving}
+                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg font-bold shadow-md"
                 >
-                  SIMPAN PENGATURAN
+                  {isSaving ? 'MENYIMPAN…' : 'SIMPAN PENGATURAN'}
                 </button>
               </div>
             </form>
@@ -477,6 +490,7 @@ export const UserManagementView: React.FC = () => {
             <p className="text-xs text-slate-700 leading-relaxed bg-red-50 p-3 rounded-xl border border-red-100 font-medium">
               Apakah Anda yakin ingin menghapus akun user <strong className="text-red-700">"{deleteTarget.name}"</strong>?
             </p>
+            {errorBox}
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
                 onClick={() => setDeleteTarget(null)}
@@ -486,9 +500,10 @@ export const UserManagementView: React.FC = () => {
               </button>
               <button
                 onClick={confirmDeleteUser}
-                className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 rounded-xl shadow-md transition"
+                disabled={isSaving}
+                className="px-5 py-2 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-xl shadow-md transition"
               >
-                Ya, Hapus Akun
+                {isSaving ? 'Menghapus…' : 'Ya, Hapus Akun'}
               </button>
             </div>
           </div>
