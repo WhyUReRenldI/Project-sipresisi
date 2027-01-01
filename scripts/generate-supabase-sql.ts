@@ -144,7 +144,11 @@ writeFileSync(outPath, lines.join('\n'), 'utf-8');
 // Salinan sebagai modul TS: aplikasi (Vite) dan skrip verifikasi (Node)
 // memakai sumber yang sama tanpa bergantung pada import ?raw milik Vite.
 const schemaPath = resolve(here, '../supabase/sql/01_schema.sql');
-const schemaText = readFileSync(schemaPath, 'utf-8');
+const baseSchemaText = readFileSync(schemaPath, 'utf-8');
+// Login baru ikut ditempel di akhir skema: menjalankan ulang skema dari halaman
+// Database tidak boleh membuka lagi penulisan akun dari browser.
+const authPrepareText = readFileSync(resolve(here, '../supabase/sql/03_auth_prepare.sql'), 'utf-8');
+const schemaText = `${baseSchemaText}\n${authPrepareText}`;
 const seedText = readFileSync(outPath, 'utf-8');
 const modulePath = resolve(here, '../src/lib/sqlText.ts');
 writeFileSync(
@@ -185,7 +189,7 @@ const migrationsDir = resolve(here, '../supabase/migrations');
 mkdirSync(migrationsDir, { recursive: true });
 writeFileSync(
   resolve(migrationsDir, '20251201000000_init_schema.sql'),
-  `${schemaText}`,
+  `${baseSchemaText}`,
   'utf-8'
 );
 writeFileSync(
@@ -196,13 +200,16 @@ writeFileSync(
 
 // Database yang sudah berjalan tidak menjalankan ulang init_schema, jadi blok
 // RPC hemat egress juga diterbitkan sebagai migrasi sendiri (cukup tempel ini).
-const egressBlock = schemaText.match(/-- >>> EGRESS-RPC[\s\S]*-- <<< EGRESS-RPC\n/);
+const egressBlock = baseSchemaText.match(/-- >>> EGRESS-RPC[\s\S]*-- <<< EGRESS-RPC\n/);
 if (!egressBlock) throw new Error('Penanda EGRESS-RPC tidak ditemukan di 01_schema.sql');
 writeFileSync(
   resolve(migrationsDir, '20270101000000_egress_rpc.sql'),
   `${egressBlock[0]}\n-- Minta PostgREST memuat ulang daftar fungsi.\nnotify pgrst, 'reload schema';\n`,
   'utf-8'
 );
+
+// Peralihan ke Supabase Auth (lihat README-DEPLOY.md untuk urutannya).
+writeFileSync(resolve(migrationsDir, '20270102000000_auth_prepare.sql'), authPrepareText, 'utf-8');
 
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
