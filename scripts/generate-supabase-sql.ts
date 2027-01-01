@@ -15,17 +15,13 @@ import {
   INITIAL_FIELDS,
   INITIAL_REKAP_CONFIGS,
 } from '../src/data/initialData';
+import { SEED_ADMIN } from './seedAdmin';
 
 // Akun admin awal hanya ada di skrip build (tidak ikut ke bundle browser).
 // Database yang sudah berisi akun tidak terpengaruh (on conflict do nothing).
 const SEED_USERS = [
   {
-    id: 'u_admin1',
-    name: 'Administrator Utama Reskrim',
-    email: 'admin1',
-    role: 'ADMIN',
-    nrp: '80010001',
-    department: 'Mabes / Bag Binopsnal Ditreskrimum',
+    ...SEED_ADMIN,
     password: process.env.SEED_ADMIN_PASSWORD || 'admin',
   },
 ];
