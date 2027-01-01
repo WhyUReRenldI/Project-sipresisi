@@ -19,6 +19,8 @@ const records = Array.from({ length: 400 }, (_, i) => ({
   deleted_at: null,
 }));
 
+const profile = { id: 'u_uji', name: 'Uji', email: 'uji', role: 'ADMIN' };
+
 let log: string[] = [];
 const server = createServer((req, res) => {
   let body = '';
@@ -26,6 +28,14 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     const url = new URL(req.url!, 'http://x');
     const name = url.pathname.split('/').pop()!;
+    if (url.pathname.startsWith('/auth/v1/')) {
+      res.setHeader('content-type', 'application/json');
+      const expires_in = 3600;
+      return res.end(JSON.stringify({
+        access_token: 'e30.e30.e30', refresh_token: 'tiruan', token_type: 'bearer', expires_in,
+        expires_at: Math.floor(Date.now() / 1000) + expires_in, user: { id: 'auth-tiruan' },
+      }));
+    }
     if (req.method === 'HEAD' || (req.method !== 'GET' && !url.pathname.includes('/rpc/'))) {
       log.push(`${req.method} ${name}`);
       res.statusCode = 201;
@@ -40,7 +50,9 @@ const server = createServer((req, res) => {
         ['users', 'registers', 'fields', 'records', 'audit_logs', 'rekap_configs', 'import_batches',
           'dedup_columns', 'auth_rpc', 'records_page_rpc', 'egress_rpc'].map((k) => [k, true])
       );
-    } else if (name === 'registers') out = INITIAL_REGISTERS.map(snake);
+    } else if (name === 'app_current_user') out = profile;
+    else if (name === 'users') out = [profile];
+    else if (name === 'registers') out = INITIAL_REGISTERS.map(snake);
     else if (name === 'fields') out = INITIAL_FIELDS.map(snake);
     else if (name === 'rekap_configs') out = INITIAL_REKAP_CONFIGS.map(snake);
     else if (name === 'app_records_page') out = { total: 200, rows: records.slice(0, 10) };
@@ -71,7 +83,16 @@ const check = (name: string, ok: boolean, extra = '') => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const count = (n: string) => log.filter((x) => x === n).length;
 
+const sessionStore = new Map<string, string>();
+(globalThis as any).localStorage = {
+  getItem: (k: string) => sessionStore.get(k) ?? null,
+  setItem: (k: string, v: string) => void sessionStore.set(k, v),
+  removeItem: (k: string) => void sessionStore.delete(k),
+};
 await store.initSupabaseSync();
+const login = await store.login('uji', 'uji-tiruan');
+for (let i = 0; i < 100 && !store.isInitialized(); i++) await sleep(50);
+check('masuk dan data termuat', store.isInitialized(), login.message);
 
 // Tiru RegisterView: muat ulang halaman B2 setiap versi register-nya naik.
 let seen = store.getRegisterVersion('B2');

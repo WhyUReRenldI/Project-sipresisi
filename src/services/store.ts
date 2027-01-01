@@ -28,13 +28,15 @@ import {
 // Supabase. Memori hanya menampung salinan untuk render; setiap perubahan
 // langsung dikirim ke database dan setiap perangkat menarik data yang sama.
 //
-// Yang tersisa di localStorage hanyalah identitas sesi login (tanpa password)
-// agar pengguna tidak perlu login ulang saat halaman dimuat kembali.
+// Yang tersisa di localStorage hanyalah sesi login: token milik supabase-js dan
+// identitas + batas waktu di SESSION_KEY. Identitas di sini hanya untuk
+// tampilan; hak akses sebenarnya selalu diperiksa database.
 // ---------------------------------------------------------------------------
-const SESSION_KEY = 'app_session_v2';
+const SESSION_KEY = 'app_session_v3';
 
 /** Kunci lama yang menyimpan data/antrean/tombstone di browser. Dihapus. */
 const LEGACY_DATA_KEYS = [
+  'app_session_v2',
   'app_data_users_v4',
   'app_data_registers_v1',
   'app_data_fields_v3',
@@ -62,6 +64,12 @@ const REALTIME_MIN_INTERVAL_MS = 5_000;
 const OWN_ECHO_TTL_MS = 60_000;
 
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 jam
+/** Batas menunggu audit "keluar" terkirim sebelum token dibuang. */
+const LOGOUT_AUDIT_WAIT_MS = 3_000;
+
+const SESSION_ENDED = 'Sesi Anda berakhir. Silakan masuk kembali.';
+const ACCOUNT_GONE = 'Akun Anda tidak lagi terdaftar. Hubungi administrator.';
+const SERVER_UNREACHABLE = 'Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.';
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -121,7 +129,6 @@ export interface SessionInfo {
   name: string;
   email: string;
   role: Role;
-  token: string;
   expiresAt: number;
 }
 
@@ -207,18 +214,6 @@ const emptyState = (): StoreState => ({
   importBatches: [],
 });
 
-const randomToken = (): string => {
-  try {
-    const buf = new Uint8Array(24);
-    crypto.getRandomValues(buf);
-    return Array.from(buf)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  } catch {
-    return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
-  }
-};
-
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
@@ -237,6 +232,14 @@ class DataStore {
   private realtimeOff: (() => void) | null = null;
   private dirtyTables = new Set<db.SupabaseTable>();
   private health: db.DatabaseHealth | null = null;
+  /** Pemilik data yang sedang ada di memori; null = belum masuk. */
+  private activeUserId: string | null = null;
+  /** Naik saat sesi dimulai/berakhir; hasil dari sesi sebelumnya dibuang. */
+  private sessionEpoch = 0;
+  private expiryTimer: any = null;
+  private resumePromise: Promise<void> | null = null;
+  private signOutPromise: Promise<void> | null = null;
+  private sessionNotice: string | null = null;
   private legacySnapshot: LegacySnapshot | null = null;
   // Cache records bersifat lazy: saat awal hanya katalog (register/fields/
   // users/rekap) yang dimuat. Daftar record diambil per register atau per
@@ -295,11 +298,11 @@ class DataStore {
    *   browser copy is kept so the migration can be retried later.
    */
   private async migrateLegacyDataIfPossible(): Promise<void> {
+    const epoch = this.sessionEpoch;
     if (!this.legacySnapshot) {
       this.purgeLegacyStorage();
       return;
     }
-    if (!db.isSupabaseConfigured()) return;
 
     const health = await db.checkDatabaseHealth();
     if (!health.reachable) return;
@@ -316,9 +319,21 @@ class DataStore {
       return;
     }
 
+    // Katalog hanya boleh ditulis admin; data ditahan sampai admin masuk.
+    if (!this.isAdmin() || epoch !== this.sessionEpoch) return;
+
+    const accounts = this.legacySnapshot.users.map((u) => u.email);
     const migrated = await importLegacySnapshotToSupabase(this.legacySnapshot);
     if (migrated) {
       this.purgeLegacyStorage();
+      if (accounts.length > 0) {
+        void this.addAuditLog(
+          'IMPORT',
+          'USER_SETTING',
+          undefined,
+          `Data browser lama dipindahkan. Akun berikut tidak ikut dan perlu dibuat ulang di User Management: ${accounts.join(', ')}`
+        );
+      }
     } else {
       this.sync.lastError =
         'Migrasi data lama ke database gagal. Data browser dipertahankan; muat ulang halaman untuk mencoba lagi.';
@@ -326,14 +341,13 @@ class DataStore {
   }
 
   // -------------------------------------------------------------------------
-  // Auth (sesi hanya identitas; password tidak pernah disimpan)
+  // Sesi login (Supabase Auth)
   // -------------------------------------------------------------------------
   getSession(): SessionInfo | null {
     const s = readSessionRaw();
     if (!s || !s.userId || !s.expiresAt) return null;
     if (Date.now() > s.expiresAt) {
-      writeSessionRaw(null);
-      notifyListeners();
+      this.closeSession(SESSION_ENDED);
       return null;
     }
     return s;
@@ -356,16 +370,23 @@ class DataStore {
     };
   }
 
-  setCurrentUser(user: User): void {
-    const session = this.getSession();
-    if (!session || session.userId !== user.id) return;
+  private isAdmin(): boolean {
+    return String(this.getCurrentUser()?.role).toUpperCase() === 'ADMIN';
+  }
+
+  /** Alasan sesi terakhir berakhir, untuk layar login. */
+  getSessionNotice(): string | null {
+    return this.sessionNotice;
+  }
+
+  private writeIdentity(user: User, expiresAt: number): void {
     writeSessionRaw({
-      ...session,
+      userId: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
+      expiresAt,
     });
-    notifyListeners();
   }
 
   async login(loginName: string, password: string): Promise<LoginResult> {
@@ -380,11 +401,9 @@ class DataStore {
       };
     }
 
-    let result = await db.loginWithPassword(login, password);
-    if (!result.ok && result.needsMigration) {
-      result = await this.legacyLogin(login, password);
-    }
-
+    // Keluar yang masih berjalan akan membuang token sesi baru ini.
+    await this.signOutPromise;
+    const result = await db.signIn(login, password);
     if (!result.ok || !result.user) {
       return {
         success: false,
@@ -394,21 +413,11 @@ class DataStore {
     }
 
     const user = result.user;
-    const session: SessionInfo = {
-      userId: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      token: randomToken(),
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    };
-    writeSessionRaw(session);
-
-    const idx = this.state.users.findIndex((u) => u.id === user.id);
-    if (idx === -1) this.state.users = [...this.state.users, user];
-    else this.state.users[idx] = { ...this.state.users[idx], ...user };
-
-    this.addAuditLog(
+    this.endSession();
+    this.sessionNotice = null;
+    this.writeIdentity(user, Date.now() + SESSION_TTL_MS);
+    void this.startSession(user);
+    void this.addAuditLog(
       'CREATE',
       'AUTH',
       user.id,
@@ -418,134 +427,178 @@ class DataStore {
     return { success: true, message: 'Berhasil login.', user };
   }
 
-  /** Jalur transisi sebelum SQL keamanan dijalankan di Supabase. */
-  private async legacyLogin(login: string, password: string): Promise<db.AuthResult> {
-    const client = db.getSupabaseClient();
-    if (!client)
-      return { ok: false, error: 'Sistem belum siap. Silakan hubungi administrator unit.' };
-    const { data, error } = await client
-      .from('users')
-      .select('id,name,email,role,nrp,department,password')
-      .ilike('email', login)
-      .maybeSingle();
-
-    if (error) {
-      return {
-        ok: false,
-        needsMigration: true,
-        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
-      };
-    }
-    if (!data || data.password !== password) {
-      return { ok: false, error: 'Username atau password salah.' };
-    }
-    return {
-      ok: true,
-      user: {
-        id: data.id,
-        name: data.name,
-        email: data.email,
-        role: data.role,
-        nrp: data.nrp || undefined,
-        department: data.department || undefined,
-      },
-    };
+  async logout(): Promise<void> {
+    const user = this.getCurrentUser();
+    const audit = user
+      ? this.addAuditLog('DELETE', 'AUTH', user.id, `User ${user.name} keluar dari sistem.`)
+      : Promise.resolve(true);
+    const sent = Promise.race([
+      audit,
+      new Promise((resolve) => setTimeout(resolve, LOGOUT_AUDIT_WAIT_MS)),
+    ]);
+    this.closeSession(null, sent);
+    await this.signOutPromise;
   }
 
-  logout(): void {
-    const user = this.getCurrentUser();
-    if (user) {
-      this.addAuditLog('DELETE', 'AUTH', user.id, `User ${user.name} keluar dari sistem.`);
+  /** Akhiri sesi sekarang juga, lalu buang tokennya (setelah `before` selesai). */
+  private closeSession(notice: string | null, before?: Promise<unknown>): void {
+    this.endSession();
+    this.sessionNotice = notice;
+    const done = (async () => {
+      await before;
+      await db.signOut();
+    })()
+      .catch((e) => console.warn('Gagal mengakhiri sesi Supabase:', e))
+      .finally(() => {
+        if (this.signOutPromise === done) this.signOutPromise = null;
+      });
+    this.signOutPromise = done;
+  }
+
+  /** Muat data dan berlangganan realtime untuk pengguna yang sudah terverifikasi. */
+  private async startSession(user: User): Promise<void> {
+    const epoch = ++this.sessionEpoch;
+    this.activeUserId = user.id;
+    const session = readSessionRaw();
+    if (this.expiryTimer) clearTimeout(this.expiryTimer);
+    this.expiryTimer = setTimeout(
+      () => this.getSession(),
+      Math.max(0, (session?.expiresAt ?? 0) - Date.now()) + 1
+    );
+
+    // Pindahkan data browser lama (bila ada) sebelum data pusat dimuat.
+    await this.migrateLegacyDataIfPossible();
+    if (epoch !== this.sessionEpoch) return;
+    await this.hydrate();
+    if (epoch !== this.sessionEpoch) return;
+    try {
+      this.realtimeOff = db.subscribeSupabaseRealtime((table, payload) => {
+        if (epoch === this.sessionEpoch) this.handleRealtimeChange(table, payload);
+      });
+    } catch (e) {
+      console.warn('Realtime tidak tersedia; sinkron manual lewat tombol Sinkron:', e);
     }
-    writeSessionRaw(null);
+  }
+
+  /**
+   * Hentikan semua kegiatan sesi dan kosongkan data di memori.
+   * `keepStored`: identitas di localStorage dibiarkan (halaman ditutup, atau
+   * tab lain sudah menggantinya).
+   */
+  private endSession(opts: { keepStored?: boolean } = {}): void {
+    this.sessionEpoch += 1;
+    this.activeUserId = null;
+    [this.expiryTimer, this.refreshTimer, this.recordFlushTimer].forEach((t) => t && clearTimeout(t));
+    this.expiryTimer = this.refreshTimer = this.recordFlushTimer = null;
+    this.realtimeOff?.();
+    this.realtimeOff = null;
+    this.clearData();
+    this.health = null;
+    this.sync.tablesReady = false;
+    this.sync.lastSyncAt = null;
+    this.sync.lastError = null;
+    if (!opts.keepStored) writeSessionRaw(null);
     notifyListeners();
   }
 
+  /** Lanjutkan sesi yang tersimpan di browser ini, bila masih berlaku. */
+  private resumeSession(): Promise<void> {
+    if (this.resumePromise) return this.resumePromise;
+    const task = (async () => {
+      await this.signOutPromise;
+      const stored = this.getSession();
+      if (!stored) return;
+      const epoch = this.sessionEpoch;
+      const restored = await db.restoreUser();
+      if (epoch !== this.sessionEpoch) return;
+      if (restored.status === 'none') {
+        this.closeSession(SESSION_ENDED);
+      } else if (restored.status === 'offline') {
+        this.setSyncError(SERVER_UNREACHABLE);
+      } else {
+        this.writeIdentity(restored.user, stored.expiresAt);
+        await this.startSession(restored.user);
+      }
+    })().finally(() => {
+      this.resumePromise = null;
+    });
+    this.resumePromise = task;
+    return task;
+  }
+
+  /** Tab lain masuk, keluar, atau berganti akun. */
+  private handleStoredSessionChange(): void {
+    const userId = readSessionRaw()?.userId ?? null;
+    if (userId === this.activeUserId) return;
+    this.endSession({ keepStored: true });
+    if (userId) void this.resumeSession();
+  }
+
   // -------------------------------------------------------------------------
-  // Users
+  // Users (ditulis lewat server; layar menunggu hasilnya)
   // -------------------------------------------------------------------------
   getUsers(): User[] {
     return this.state.users;
   }
 
-  updateUser(userId: string, updatedFields: Partial<User>): boolean {
-    const idx = this.state.users.findIndex((u) => u.id === userId);
-    if (idx === -1) return false;
+  async updateUser(userId: string, changes: Partial<User>): Promise<db.UserResult> {
+    const epoch = this.sessionEpoch;
+    const result = await db.updateUser(userId, changes);
+    if (!result.ok || !result.user || epoch !== this.sessionEpoch) return result;
+    const updated = result.user;
+    this.state.users = this.state.users.map((u) => (u.id === userId ? updated : u));
 
-    const password = updatedFields.password;
-    const { password: _ignored, ...safeFields } = updatedFields;
-    const updated: User = { ...this.state.users[idx], ...safeFields };
-    delete (updated as any).password;
-    this.state.users = this.state.users.map((u, i) => (i === idx ? updated : u));
+    const session = this.getSession();
+    if (session?.userId === userId) {
+      this.writeIdentity(updated, session.expiresAt);
+      // Mengganti password mengakhiri semua sesi akun itu, termasuk yang ini.
+      if (changes.password && !(await db.signIn(updated.email, changes.password)).ok) {
+        this.closeSession(SESSION_ENDED);
+        return result;
+      }
+    }
 
-    void this.persistUser(updated);
-    if (password) void this.setUserPassword(userId, password);
-    if (this.getSession()?.userId === userId) this.setCurrentUser(updated);
-
-    this.addAuditLog(
+    void this.addAuditLog(
       'UPDATE',
       'USER_SETTING',
       userId,
-      `Admin mengubah data${password ? ' & password ' : ' '}akun user: ${updated.name} (${updated.email})`
+      `Admin mengubah data${changes.password ? ' & password ' : ' '}akun user: ${updated.name} (${updated.email})`
     );
     notifyListeners();
-    return true;
+    return result;
   }
 
-  /** Set password lewat RPC; password tidak pernah disimpan di klien. */
-  async setUserPassword(userId: string, password: string): Promise<boolean> {
-    if (!db.isSupabaseConfigured()) return false;
-    const ok = await db.setPasswordInSupabase(userId, password);
-    if (!ok) this.setSyncError('Gagal mengganti password di database.');
-    return ok;
-  }
-
-  addUser(newUser: Partial<User>): User {
-    const created: User = {
-      id: `usr_${Date.now()}`,
-      name: newUser.name || 'User Baru',
-      email: (newUser.email || `user_${Date.now()}`).trim(),
-      role: newUser.role || 'USER',
-      nrp: newUser.nrp || undefined,
-      department: newUser.department || undefined,
-    };
-
-    this.state.users = [...this.state.users, created];
-    void this.persistUser(created);
-    if (newUser.password) void this.setUserPassword(created.id, newUser.password);
-
-    this.addAuditLog(
+  async addUser(newUser: Partial<User>): Promise<db.UserResult> {
+    const epoch = this.sessionEpoch;
+    const result = await db.createUser(newUser);
+    if (!result.ok || !result.user || epoch !== this.sessionEpoch) return result;
+    const created = result.user;
+    this.state.users = [...this.state.users.filter((u) => u.id !== created.id), created];
+    void this.addAuditLog(
       'CREATE',
       'USER_SETTING',
       created.id,
       `Admin membuat akun user baru: ${created.name} (${created.email})`
     );
     notifyListeners();
-    return created;
+    return result;
   }
 
-  deleteUser(userId: string): boolean {
+  async deleteUser(userId: string): Promise<db.UserResult> {
+    const epoch = this.sessionEpoch;
     const target = this.state.users.find((u) => u.id === userId);
-    if (!target) return false;
-
+    const result = await db.deleteUser(userId);
+    if (!result.ok || epoch !== this.sessionEpoch) return result;
     this.state.users = this.state.users.filter((u) => u.id !== userId);
-    void db.deleteUserFromSupabase(userId).then((ok) => {
-      if (!ok) this.failAndReload('Gagal menghapus akun di database.');
-    });
-
-    this.addAuditLog(
+    void this.addAuditLog(
       'DELETE',
       'USER_SETTING',
       userId,
-      `Admin menghapus akun user: ${target.name} (${target.email})`
+      `Admin menghapus akun user: ${target?.name ?? userId} (${target?.email ?? '-'})`
     );
+    if (userId === this.activeUserId) this.closeSession(ACCOUNT_GONE);
     notifyListeners();
-    return true;
-  }
-
-  private async persistUser(user: User): Promise<void> {
-    const ok = await db.upsertUserToSupabase(user);
-    if (!ok) this.failAndReload('Gagal menyimpan akun ke database.');
+    return result;
   }
 
   // -------------------------------------------------------------------------
@@ -880,6 +933,8 @@ class DataStore {
    * form input/edit dan impor. Mengembalikan false bila gagal dimuat.
    */
   async ensureRegisterIndex(registerId: string, fresh = false): Promise<boolean> {
+    if (!this.activeUserId) return false;
+    const epoch = this.sessionEpoch;
     if (this.isRegisterRecordsLoaded(registerId)) return true;
     const identityKey = getIdentityFieldKey(this.getFieldsByRegisterId(registerId));
     const current = this.registerIndexes.get(registerId);
@@ -892,6 +947,7 @@ class DataStore {
       const late = new Map<string, RecordItem | null>();
       this.indexLate.set(registerId, late);
       const rows = await db.fetchRegisterIndexFromSupabase(registerId, identityKey);
+      if (epoch !== this.sessionEpoch) return false;
       this.indexLate.delete(registerId);
       if (!rows) return false;
       const map = new Map(rows.map((r) => [r.id, r]));
@@ -901,7 +957,7 @@ class DataStore {
       notifyListeners();
       return true;
     })().finally(() => {
-      this.indexPromises.delete(registerId);
+      if (epoch === this.sessionEpoch) this.indexPromises.delete(registerId);
     });
     this.indexPromises.set(registerId, task);
     return task;
@@ -955,13 +1011,15 @@ class DataStore {
 
   /** Muat semua record satu register ke cache (fallback tanpa RPC halaman). */
   async ensureRegisterRecords(registerId: string): Promise<void> {
+    if (!this.activeUserId) return;
+    const epoch = this.sessionEpoch;
     if (this.isRegisterRecordsLoaded(registerId)) return;
     const inflight = this.registerLoadPromises.get(registerId);
     if (inflight) return inflight;
 
     const task = (async () => {
       const fetched = await db.fetchRecordsByRegisterFromSupabase(registerId);
-      if (fetched === null) return;
+      if (fetched === null || epoch !== this.sessionEpoch) return;
       const active = fetched.filter((r) => !r.deletedAt);
       const others = this.state.records.filter((r) => r.registerId !== registerId);
       this.state.records = [...others, ...active];
@@ -971,7 +1029,7 @@ class DataStore {
       this.sync.lastSyncAt = new Date().toISOString();
       notifyListeners();
     })().finally(() => {
-      this.registerLoadPromises.delete(registerId);
+      if (epoch === this.sessionEpoch) this.registerLoadPromises.delete(registerId);
     });
 
     this.registerLoadPromises.set(registerId, task);
@@ -980,12 +1038,14 @@ class DataStore {
 
   /** Muat semua record semua register. Mahal: hanya backup dan fallback tanpa RPC. */
   async ensureAllRecords(): Promise<void> {
+    if (!this.activeUserId) return;
+    const epoch = this.sessionEpoch;
     if (this.allRecordsLoaded) return;
     if (this.allRecordsPromise) return this.allRecordsPromise;
 
     this.allRecordsPromise = (async () => {
       const fetched = await db.fetchRecordsFromSupabase();
-      if (fetched === null) return;
+      if (fetched === null || epoch !== this.sessionEpoch) return;
       this.state.records = fetched.filter((r) => !r.deletedAt);
       this.allRecordsLoaded = true;
       this.loadedRegisterIds = new Set(
@@ -996,7 +1056,7 @@ class DataStore {
       this.sync.lastSyncAt = new Date().toISOString();
       notifyListeners();
     })().finally(() => {
-      this.allRecordsPromise = null;
+      if (epoch === this.sessionEpoch) this.allRecordsPromise = null;
     });
 
     return this.allRecordsPromise;
@@ -1931,7 +1991,7 @@ class DataStore {
     registerCode: string,
     recordId: string | undefined,
     details: string
-  ): void {
+  ): Promise<boolean> {
     const user = this.getCurrentUser();
     const newLog: AuditLog = {
       id: `log_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -1946,7 +2006,7 @@ class DataStore {
     };
 
     this.state.audit = [newLog, ...this.state.audit].slice(0, 500);
-    void db.upsertAuditLogToSupabase(newLog);
+    return db.insertAuditLogToSupabase(newLog);
   }
 
   // -------------------------------------------------------------------------
@@ -1979,7 +2039,10 @@ class DataStore {
 
   /** Muat ulang seluruh state dari Supabase (satu-satunya sumber data). */
   private async hydrate(): Promise<void> {
+    if (!this.activeUserId) return;
+    const epoch = this.sessionEpoch;
     const health = await db.checkDatabaseHealth();
+    if (epoch !== this.sessionEpoch) return;
     this.health = health;
     this.sync.configured = health.configured;
     this.sync.online = health.reachable;
@@ -2007,6 +2070,7 @@ class DataStore {
     }
 
     const registers = await db.fetchRegistersFromSupabase();
+    if (epoch !== this.sessionEpoch) return;
     if (registers === null) {
       this.sync.lastError = 'Gagal membaca tabel registers.';
       notifyListeners();
@@ -2015,6 +2079,13 @@ class DataStore {
 
     // Katalog tidak lagi di-seed dari browser: database adalah sumber tunggal.
     if (registers.length === 0) {
+      // Akun yang sudah dihapus juga melihat tabel kosong.
+      const own = await db.restoreUser();
+      if (epoch !== this.sessionEpoch) return;
+      if (own.status === 'none') {
+        this.closeSession(ACCOUNT_GONE);
+        return;
+      }
       this.sync.tablesReady = false;
       this.sync.lastError =
         'Database belum berisi katalog register. Jalankan SQL instalasi di menu Database & SQL.';
@@ -2030,6 +2101,8 @@ class DataStore {
       db.fetchAuditLogsFromSupabase(500),
       health.tables.import_batches ? db.fetchImportBatchesFromSupabase(200) : Promise.resolve(null),
     ]);
+
+    if (epoch !== this.sessionEpoch || this.closeIfAccountGone(users)) return;
 
     const recordsPage = db.getSchemaFeatures().recordsPage;
     // Jangan pernah menarik seluruh tabel records di hydrate: pada tabel besar
@@ -2067,6 +2140,13 @@ class DataStore {
     this.sync.lastSyncAt = new Date().toISOString();
     this.initialized = true;
     notifyListeners();
+  }
+
+  /** Profil sendiri hilang dari daftar user = akun dihapus admin. */
+  private closeIfAccountGone(users: User[] | null): boolean {
+    if (!users || users.some((u) => u.id === this.activeUserId)) return false;
+    this.closeSession(ACCOUNT_GONE);
+    return true;
   }
 
   /**
@@ -2144,6 +2224,8 @@ class DataStore {
   }
 
   private handleVisible(): void {
+    // Timer batas sesi bisa terlambat bila komputer sempat tidur.
+    if (!this.getSession() || !this.activeUserId) return;
     if (this.changedRegisters.size > 0 && !this.recordFlushTimer) this.flushRealtimeRecords();
   }
 
@@ -2166,16 +2248,22 @@ class DataStore {
   }
 
   private async refreshCounts(): Promise<void> {
+    if (!this.activeUserId) return;
+    const epoch = this.sessionEpoch;
     if (this.allRecordsLoaded) {
       this.recomputeRegisterCounts();
     } else {
-      this.applyViewCounts(await db.fetchRegisterCountsFromSupabase());
+      const counts = await db.fetchRegisterCountsFromSupabase();
+      if (epoch !== this.sessionEpoch) return;
+      this.applyViewCounts(counts);
     }
     notifyListeners();
   }
 
   private async flushDirtyTables(): Promise<void> {
-    if (this.dirtyTables.size === 0) return;
+    if (!this.activeUserId || this.dirtyTables.size === 0) return;
+    const epoch = this.sessionEpoch;
+    const current = () => epoch === this.sessionEpoch;
     const tables = Array.from(this.dirtyTables);
     this.dirtyTables.clear();
     const jobs: Promise<void>[] = [];
@@ -2184,37 +2272,38 @@ class DataStore {
       if (table === 'registers') {
         jobs.push(
           db.fetchRegistersFromSupabase().then((data) => {
-            if (data) this.state.registers = data;
+            if (data && current()) this.state.registers = data;
           })
         );
       } else if (table === 'fields') {
         jobs.push(
           db.fetchFieldsFromSupabase().then((data) => {
-            if (data) this.state.fields = data;
+            if (data && current()) this.state.fields = data;
           })
         );
       } else if (table === 'users') {
         jobs.push(
           db.fetchUsersFromSupabase().then((data) => {
-            if (data) this.state.users = data;
+            if (data && current() && !this.closeIfAccountGone(data)) this.state.users = data;
           })
         );
       } else if (table === 'rekap_configs' && this.health?.tables.rekap_configs) {
         jobs.push(
           db.fetchRekapConfigsFromSupabase().then((data) => {
-            if (data) this.state.rekap = data;
+            if (data && current()) this.state.rekap = data;
           })
         );
       } else if (table === 'import_batches' && this.health?.tables.import_batches) {
         jobs.push(
           db.fetchImportBatchesFromSupabase(200).then((data) => {
-            if (data) this.state.importBatches = data;
+            if (data && current()) this.state.importBatches = data;
           })
         );
       }
     }
 
     await Promise.all(jobs);
+    if (!current()) return;
     this.sync.lastSyncAt = new Date().toISOString();
     notifyListeners();
   }
@@ -2222,7 +2311,11 @@ class DataStore {
   /** Muat ulang penuh (realtime, fokus jendela, tombol Sinkron). */
   async refreshAll(): Promise<void> {
     if (!db.isSupabaseConfigured()) return;
+    // Sesi tersimpan yang belum sempat diperiksa (mis. dibuka saat offline).
+    if (!this.activeUserId) return this.resumeSession();
+    const epoch = this.sessionEpoch;
     await this.hydrate();
+    if (epoch !== this.sessionEpoch) return;
     // Perubahan bisa terlewat selama terputus: muat ulang halaman yang terbuka.
     this.markIndexesStale();
     this.registersEpoch += 1;
@@ -2241,6 +2334,9 @@ class DataStore {
     });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') this.handleVisible();
+    });
+    window.addEventListener('storage', (e) => {
+      if (e.key === SESSION_KEY) this.handleStoredSessionChange();
     });
     window.addEventListener('offline', () => {
       this.sync.online = false;
@@ -2261,22 +2357,19 @@ class DataStore {
 
       this.setupAutoSyncListeners();
 
-      // Migrasikan data browser lama (jika ada) sebelum hydrate. Supabase tetap
-      // menjadi sumber data; blok ini hanya mencegah kehilangan data pengguna
-      // dari versi aplikasi yang masih memakai localStorage.
-      await this.migrateLegacyDataIfPossible();
-
-      await this.hydrate();
-
-      if (!this.realtimeOff) {
-        try {
-          this.realtimeOff = db.subscribeSupabaseRealtime((table, payload) =>
-            this.handleRealtimeChange(table, payload)
-          );
-        } catch (e) {
-          console.warn('Realtime tidak tersedia; sinkron manual lewat tombol Sinkron:', e);
-        }
+      db.onSignedOut(() => {
+        if (this.activeUserId) this.closeSession(SESSION_ENDED);
+      });
+      try {
+        localStorage?.removeItem('app_session_v2');
+      } catch {
+        /* localStorage tidak tersedia */
       }
+
+      // Belum masuk: tidak ada data yang dimuat. Token tanpa identitas (tab
+      // ditutup di tengah proses keluar) dibuang.
+      if (this.getSession()) await this.resumeSession();
+      else await (this.signOutPromise ?? db.signOut());
     })();
 
     return this.initPromise;
@@ -2340,17 +2433,28 @@ class DataStore {
 
   /** Tidak ada data lokal; cukup tarik ulang dari database. */
   resetToDefaultData(): void {
+    this.clearData();
+    notifyListeners();
+    void this.hydrate();
+  }
+
+  private clearData(): void {
     this.state = emptyState();
+    this.initialized = false;
     this.loadedRegisterIds = new Set();
     this.registerLoadPromises.clear();
     this.registerIndexes.clear();
+    this.indexPromises.clear();
+    this.indexLate.clear();
     this.allRecordsLoaded = false;
     this.allRecordsPromise = null;
     this.registerCounts = {};
+    this.pendingRecords = new Map();
+    this.changedRegisters.clear();
+    this.ownEchoes.clear();
+    this.dirtyTables.clear();
+    this.registersEpoch += 1;
     this.bumpRecordsVersion();
-    this.initialized = false;
-    notifyListeners();
-    void this.hydrate();
   }
 
   // -------------------------------------------------------------------------
@@ -2418,4 +2522,4 @@ class DataStore {
 }
 
 export const store = new DataStore();
-store.initSupabaseSync();
+void store.initSupabaseSync();

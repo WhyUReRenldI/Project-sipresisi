@@ -15,6 +15,7 @@
     "verify:egress": "tsx scripts/verify-egress.ts",
     "verify:auth-login": "tsx scripts/verify-auth-login.ts",
     "verify:auth-rls": "tsx scripts/verify-auth-rls.ts",
+    "verify:auth-store": "tsx scripts/verify-auth-store.ts",
     "verify:auth-server": "tsx scripts/verify-auth-server.ts",
     "auth:migrate": "tsx scripts/migrate-auth-users.ts",
     "auth:stop": "supabase stop --workdir scripts/auth-stack"

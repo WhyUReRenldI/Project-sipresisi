@@ -47,7 +47,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    store.logout();
+    void store.logout();
     setActiveView('dashboard');
   };
 
@@ -87,7 +87,7 @@ export default function App() {
           </button>
           <button
             onClick={() => {
-              store.logout();
+              void store.logout();
               setActiveView('dashboard');
             }}
             className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold"
