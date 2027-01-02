@@ -7,6 +7,7 @@ import {
   normalizeCellValue,
   parseDelimitedText,
 } from '../src/utils/importTable';
+import { extractFieldValueFromRow } from '../src/utils/fieldMatcher';
 
 let checks = 0;
 const ok = (name: string) => {
@@ -169,6 +170,54 @@ const fieldsOf = (code: string) => {
   assert.strictEqual(issues.length, 0, JSON.stringify(issues));
   assert.strictEqual(rows[0].keterangan, 'Baris A\nBaris B');
   ok('CSV multi-line hasil ekspor Excel diparse dengan benar');
+}
+
+// 11. Sel kosong tetap kosong: tidak pernah diisi dari kolom lain.
+//     Dicek untuk setiap kolom di semua register, saat impor dan saat tampil.
+{
+  const leaks: string[] = [];
+  for (const reg of INITIAL_REGISTERS) {
+    const fields = fieldsOf(reg.code);
+    const keys = fields.map((f) => f.fieldKey);
+    for (const source of fields) {
+      const cells = keys.map((k) => (k === source.fieldKey ? 'ISI' : ''));
+      const imported = analyzeImportTable([keys, cells], fields, reg.code).rows[0] ?? {};
+      const stored = { [source.fieldKey]: 'ISI' };
+      for (const f of fields) {
+        if (f.fieldKey === source.fieldKey || f.fieldType === 'boolean') continue;
+        if (imported[f.fieldKey]) leaks.push(`impor ${reg.code}: ${source.fieldKey} -> ${f.fieldKey}`);
+        if (extractFieldValueFromRow(stored, f, fields)) leaks.push(`tampil ${reg.code}: ${source.fieldKey} -> ${f.fieldKey}`);
+      }
+      // Header yang ditulis memakai label hanya boleh mengisi satu kolom.
+      const byLabel = analyzeImportTable([[source.fieldLabel], ['ISI']], fields, reg.code).rows[0] ?? {};
+      const filled = fields.filter((f) => byLabel[f.fieldKey] === 'ISI').map((f) => f.fieldKey);
+      if (filled.length > 1) leaks.push(`label ${reg.code}: "${source.fieldLabel}" -> ${filled.join(' + ')}`);
+      if (filled.length === 0 && source.fieldType !== 'boolean') leaks.push(`label ${reg.code}: "${source.fieldLabel}" tidak masuk ke mana pun`);
+    }
+  }
+  assert.strictEqual(leaks.length, 0, `${leaks.length} sel terisi dari kolom lain, mis. ${leaks.slice(0, 6).join('; ')}`);
+  ok('Sel kosong tidak pernah diisi dari kolom lain');
+}
+
+// 12. Kolom yang tidak ada di file dibiarkan kosong; header mirip hanya diberi peringatan
+{
+  const fields = fieldsOf('B1');
+  const { rows, issues } = analyzeImportTable(
+    [['No LP', 'PERKARA', 'pelapor', 'nama saksi'], ['LP/1', 'Pencurian', 'Budi', 'Siti']],
+    fields,
+    'B1'
+  );
+  assert.strictEqual(rows[0].perkara, 'Pencurian');
+  assert.strictEqual(rows[0].no_lp, 'LP/1');
+  assert.strictEqual(rows[0].pelapor, 'Budi');
+  for (const key of ['tkp', 'korban', 'tersangka']) assert.strictEqual(rows[0][key], '', `${key} harus kosong`);
+  assert(issues.some((i) => i.colKey === 'nama saksi'));
+  // B6: kolom no_surat berlabel "TANGGAL", padahal ada juga kolom tanggal.
+  const b6 = fieldsOf('B6');
+  const one = (header: string) => analyzeImportTable([[header], ['1 Mei']], b6, 'B6').rows[0];
+  assert.deepStrictEqual([one('TANGGAL').no_surat, one('TANGGAL').tanggal], ['1 Mei', '']);
+  assert.deepStrictEqual([one('tanggal').no_surat, one('tanggal').tanggal], ['', '1 Mei']);
+  ok('Korban, tersangka, dan TKP tidak ditebak dari pelapor atau perkara');
 }
 
 console.log(`\nSEMUA ${checks} VERIFIKASI LOLOS`);

@@ -471,7 +471,7 @@ export const ImportExportModal: React.FC = () => {
         const userProvidedVal =
           directVal !== undefined && directVal !== null && String(directVal).trim() !== ''
             ? directVal
-            : extractFieldValueFromRow(row, f) || '';
+            : extractFieldValueFromRow(row, f, previewFields) || '';
 
         if (f.fieldKey === 'no_urut') {
           // If user provided a custom value, format it; otherwise use auto calculated sequence!

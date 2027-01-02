@@ -322,7 +322,7 @@ export const RegisterView: React.FC<RegisterViewProps> = ({ registerCode }) => {
                     {fields.map((f) => {
                       let val = rec.values[f.fieldKey];
                       if (!val || String(val).trim() === '') {
-                        val = extractFieldValueFromRow(rec.values, f);
+                        val = extractFieldValueFromRow(rec.values, f, fields);
                       }
                       if (f.fieldKey === 'no_urut' && val !== undefined && val !== null && String(val).trim() !== '') {
                         val = formatSequenceNumber(val);

@@ -250,7 +250,7 @@ export function analyzeImportTable(
 
     const rowObj: Record<string, any> = {};
     fields.forEach((f) => {
-      const extracted = extractFieldValueFromRow(rawRowObj, f);
+      const extracted = extractFieldValueFromRow(rawRowObj, f, fields);
       rowObj[f.fieldKey] = f.fieldType === 'boolean' ? parseCheckboxValue(extracted) : extracted;
     });
 

@@ -5,172 +5,60 @@ export function normalizeKey(str: string): string {
   return str.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+/** Seberapa cocok sebuah header dengan kolom. 0 berarti tidak cocok. */
+function matchScore(header: string, field: RegisterField): number {
+  if (header === field.fieldKey) return 8;
+  const norm = normalizeKey(header);
+  if (!norm) return header !== '' && header === field.fieldLabel ? 4 : 0;
+  return (
+    (header === field.fieldLabel ? 4 : 0) +
+    (norm === normalizeKey(field.fieldKey) ? 2 : 0) +
+    (norm === normalizeKey(field.fieldLabel) ? 1 : 0)
+  );
+}
+
 /**
- * Robustly extracts field value from a row object, supporting:
- * 1. Exact fieldKey or fieldLabel matches
- * 2. Case-insensitive / whitespace / symbol normalized matches
- * 3. Smart Synonym / Fallback matching for cross-register CSV imports or uppercase headers
+ * Mengambil nilai sebuah kolom dari satu baris data. Header dicocokkan dengan
+ * fieldKey atau fieldLabel, persis atau setelah huruf besar, spasi, dan tanda
+ * baca diabaikan.
+ *
+ * Setiap header hanya milik satu kolom, yaitu yang paling cocok. Ini penting
+ * karena beberapa register punya label yang sama dengan nama kolom lain (di B6,
+ * no_surat berlabel "TANGGAL"). Bila sama kuat, kolom terakhir yang dipakai.
+ *
+ * Bila tidak ada yang cocok, hasilnya kosong. Jangan menebak dari kolom yang
+ * namanya mirip: nama pelapor pernah tersimpan sebagai korban dan tersangka.
  */
 export function extractFieldValueFromRow(
   rawRowObj: Record<string, any>,
-  field: RegisterField
+  field: RegisterField,
+  fields: RegisterField[]
 ): string {
   if (!rawRowObj || typeof rawRowObj !== 'object') return '';
 
-  const fieldKey = field.fieldKey;
-  const fieldLabel = field.fieldLabel;
+  // Nomor urut dibuat oleh sistem dan kolom centang tidak boleh salah isi, jadi
+  // keduanya hanya menerima header yang persis sama.
+  const exactOnly = normalizeKey(field.fieldKey) === 'nourut' || field.fieldType === 'boolean';
+  const position = fields.findIndex((f) => f.fieldKey === field.fieldKey);
 
-  // 1. Direct exact match by key
-  if (rawRowObj[fieldKey] !== undefined && rawRowObj[fieldKey] !== null && String(rawRowObj[fieldKey]).trim() !== '') {
-    return String(rawRowObj[fieldKey]).trim();
+  let best = '';
+  let bestScore = 0;
+  for (const [header, raw] of Object.entries(rawRowObj)) {
+    const value = raw === undefined || raw === null ? '' : String(raw).trim();
+    if (value === '') continue;
+
+    const score = matchScore(header, field);
+    if (score <= bestScore || (exactOnly && score < 4)) continue;
+
+    const ownedByOther = fields.some((other, i) => {
+      if (other.fieldKey === field.fieldKey) return false;
+      const otherScore = matchScore(header, other);
+      return otherScore > score || (otherScore === score && i > position);
+    });
+    if (ownedByOther) continue;
+
+    best = value;
+    bestScore = score;
   }
-
-  // 2. Direct exact match by label
-  if (rawRowObj[fieldLabel] !== undefined && rawRowObj[fieldLabel] !== null && String(rawRowObj[fieldLabel]).trim() !== '') {
-    return String(rawRowObj[fieldLabel]).trim();
-  }
-
-  const normFieldKey = normalizeKey(fieldKey);
-  const normFieldLabel = normalizeKey(fieldLabel);
-  const rawKeys = Object.keys(rawRowObj);
-
-  // Kolom nomor urut bersifat sistem (auto-generated). Jangan pernah menebak
-  // nilainya dari kolom lain lewat pencocokan sinonim: fieldKey "no_urut"
-  // dimulai dengan "no" sehingga tanpa penjagaan ini ia akan menyalin nomor
-  // LP / nomor surat dan membuat penomoran impor melompat (001, 003, 004...).
-  // Nilai hanya boleh diambil bila pengguna benar-benar menyediakan header
-  // no_urut (sudah ditangani pada pencocokan persis di atas).
-  if (normFieldKey === 'nourut') return '';
-
-  // Field checkbox hanya boleh cocok lewat nama kolom yang persis/sama;
-  // jangan pakai pencocokan sinonim di bawah agar tidak menyalin kolom lain.
-  if (field.fieldType === 'boolean') return '';
-
-  // 3. First Pass: Normalized Key or Label Match (Ignores spaces, dots, dashes, underscores, case)
-  for (const rKey of rawKeys) {
-    const val = rawRowObj[rKey];
-    if (val === undefined || val === null || String(val).trim() === '') continue;
-
-    const normRKey = normalizeKey(rKey);
-    if (normRKey === normFieldKey || normRKey === normFieldLabel) {
-      return String(val).trim();
-    }
-  }
-
-  // 4. Second Pass: Synonym / Cross-Register Smart Fallbacks
-  // Case A: Date / Time fields
-  if (normFieldKey.includes('tanggal') || normFieldKey.includes('tgl') || normFieldLabel.includes('tanggal')) {
-    for (const rKey of rawKeys) {
-      const val = rawRowObj[rKey];
-      if (val === undefined || val === null || String(val).trim() === '') continue;
-      const normRKey = normalizeKey(rKey);
-      if (
-        normRKey.includes('tanggal') ||
-        normRKey.includes('tgl') ||
-        normRKey.includes('date') ||
-        normRKey.includes('waktu') ||
-        normRKey.includes('kejadian')
-      ) {
-        return String(val).trim();
-      }
-    }
-  }
-
-  // Case B: Document / Number / ID fields (e.g. no_tahanan, no_spdp, no_lp, no_surat, no_penangkapan)
-  if (normFieldKey.startsWith('no') || normFieldKey.includes('nomor') || normFieldLabel.includes('no')) {
-    for (const rKey of rawKeys) {
-      const val = rawRowObj[rKey];
-      if (val === undefined || val === null || String(val).trim() === '') continue;
-      const normRKey = normalizeKey(rKey);
-      // Skip name fields
-      if (normRKey.includes('nama') || normRKey.includes('pelapor') || normRKey.includes('korban')) continue;
-
-      if (
-        normRKey.startsWith('no') ||
-        normRKey.includes('lp') ||
-        normRKey.includes('spdp') ||
-        normRKey.includes('tahanan') ||
-        normRKey.includes('surat') ||
-        normRKey.includes('penangkapan')
-      ) {
-        return String(val).trim();
-      }
-    }
-  }
-
-  // Case C: Name / Person / Identity fields (e.g. nama_tahanan, nama_tersangka, pelapor, korban, tersangka, dipanggil)
-  if (
-    normFieldKey.includes('nama') ||
-    normFieldKey.includes('pelapor') ||
-    normFieldKey.includes('tersangka') ||
-    normFieldKey.includes('korban') ||
-    normFieldLabel.includes('nama') ||
-    normFieldLabel.includes('identitas')
-  ) {
-    for (const rKey of rawKeys) {
-      const val = rawRowObj[rKey];
-      if (val === undefined || val === null || String(val).trim() === '') continue;
-      const normRKey = normalizeKey(rKey);
-      // Skip document numbers and dates
-      if (normRKey.startsWith('no') || normRKey.includes('tanggal') || normRKey.includes('tgl') || normRKey.includes('date')) continue;
-
-      if (
-        normRKey.includes('nama') ||
-        normRKey.includes('pelapor') ||
-        normRKey.includes('tersangka') ||
-        normRKey.includes('korban') ||
-        normRKey.includes('terlapor') ||
-        normRKey.includes('tahanan') ||
-        normRKey.includes('dipanggil')
-      ) {
-        return String(val).trim();
-      }
-    }
-  }
-
-  // Case D: Case / Article / Charge fields (e.g. pasal, perkara, tindak_pidana, kasus, keperluan)
-  if (
-    normFieldKey.includes('pasal') ||
-    normFieldKey.includes('perkara') ||
-    normFieldKey.includes('tindak') ||
-    normFieldKey.includes('kasus') ||
-    normFieldKey.includes('keperluan') ||
-    normFieldLabel.includes('pasal') ||
-    normFieldLabel.includes('perkara')
-  ) {
-    for (const rKey of rawKeys) {
-      const val = rawRowObj[rKey];
-      if (val === undefined || val === null || String(val).trim() === '') continue;
-      const normRKey = normalizeKey(rKey);
-      if (
-        normRKey.includes('pasal') ||
-        normRKey.includes('perkara') ||
-        normRKey.includes('tindak') ||
-        normRKey.includes('kasus') ||
-        normRKey.includes('keperluan') ||
-        normRKey.includes('pidana')
-      ) {
-        return String(val).trim();
-      }
-    }
-  }
-
-  // Case E: Keterangan / Notes / Ket
-  if (normFieldKey.includes('ket') || normFieldLabel.includes('ket')) {
-    for (const rKey of rawKeys) {
-      const val = rawRowObj[rKey];
-      if (val === undefined || val === null || String(val).trim() === '') continue;
-      const normRKey = normalizeKey(rKey);
-      if (
-        normRKey.includes('ket') ||
-        normRKey.includes('info') ||
-        normRKey.includes('notes') ||
-        normRKey.includes('uraian')
-      ) {
-        return String(val).trim();
-      }
-    }
-  }
-
-  return '';
+  return best;
 }
