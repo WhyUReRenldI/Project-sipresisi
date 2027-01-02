@@ -77,6 +77,9 @@ const authFailure = (action: string, error: { code?: string; message: string }):
   if (isEmailTaken(error)) return new HttpError(409, 'Username sudah dipakai.');
   if (error.code === 'weak_password') return new HttpError(400, 'Password terlalu lemah.');
   console.error(`[admin-users] ${action}:`, error.code ?? '', error.message);
+  if (isAuthRetryableFetchError(error)) {
+    return new HttpError(502, 'Layanan login tidak menjawab. Periksa data user ini, lalu simpan sekali lagi.');
+  }
   return new HttpError(502, 'Layanan login gagal memproses permintaan. Tidak ada perubahan yang disimpan.');
 };
 
@@ -209,9 +212,12 @@ export function createAdminUsersRouter(opts: { url: string; serviceKey: string }
     const restore = () =>
       service.from('users').update(Object.fromEntries(PROFILE_COLUMNS.map((k) => [k, saved[k]]))).eq('id', saved.id);
 
-    if (saved.auth_id && (renamed || password)) {
+    // Alamat selalu ikut dikirim, bukan hanya saat berubah: bila jawaban Auth
+    // pernah hilang di tengah jalan, menyimpan lagi menyamakan keduanya.
+    if (saved.auth_id && (profile.email || password)) {
       const { error } = await service.auth.admin.updateUserById(saved.auth_id, {
-        ...(renamed ? { email, email_confirm: true } : {}),
+        email,
+        email_confirm: true,
         ...(password ? { password } : {}),
       });
       if (error) await undo(restore(), authFailure('ubah akun', error));

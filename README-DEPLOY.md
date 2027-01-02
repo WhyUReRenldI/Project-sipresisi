@@ -71,7 +71,12 @@ lockdown release; these steps only close password and account changes.
 
 - Back up the database (Supabase → Database → Backups, or `pg_dump`).
 - Supabase → Authentication → Sign In / Providers: keep the Email provider on;
-  turn **off** "Allow new users to sign up" and "Allow anonymous sign-ins".
+  turn **off** "Allow new users to sign up" and "Allow anonymous sign-ins". Set
+  the minimum password length to 8: signed-in users can change their own
+  password through Supabase directly.
+- Never let `login.sipresisi.com` receive mail, including through a wildcard or
+  catch-all. Accounts use internal addresses there, and whoever reads that mail
+  could reset passwords.
 - Authentication → Rate Limits: raise sign-ins. The limit counts per IP
   address, and a whole office usually shares one. Everyone signs in again on
   release day.
@@ -101,19 +106,32 @@ grant execute on function public.app_set_password(text, text) to anon, authentic
 bun install --frozen-lockfile
 export SUPABASE_URL=https://<project-ref>.supabase.co
 read -rs "SUPABASE_SERVICE_ROLE_KEY?Service key: " && export SUPABASE_SERVICE_ROLE_KEY
-npx tsx scripts/migrate-auth-users.ts                          # check only
-npx tsx scripts/migrate-auth-users.ts --apply --only <test-username>
 ```
 
-Review the list first. Every admin must be someone you know: until step 2 anyone
-could have made themselves an admin. Fix duplicate usernames it reports.
+Check first; this changes nothing:
 
-Then confirm that the test account can sign in with its existing password. This
+```bash
+npx tsx scripts/migrate-auth-users.ts
+```
+
+Review the list before copying. Every admin must be someone you know: until
+step 2 anyone could have made themselves an admin. Fix duplicate usernames it
+reports. Accounts listed without a password cannot sign in afterwards; for an
+admin, set a password in User Management after step 4 or remove the account, so
+that it does not count as your last remaining admin.
+
+Then copy one test account:
+
+```bash
+npx tsx scripts/migrate-auth-users.ts --apply --only "<test-username>"
+```
+
+Confirm that the test account can sign in with its existing password. This
 must print `200`:
 
 ```bash
 read -rs "PW?Password akun uji: "
-curl -s -o /dev/null -w '%{http_code}\n' "$SUPABASE_URL/auth/v1/token?grant_type=password" -H "apikey: <anon-key>" -H 'content-type: application/json' -d "{\"email\":\"<test-username>@login.sipresisi.com\",\"password\":\"$PW\"}"
+PW="$PW" node -e 'console.log(JSON.stringify({email: process.argv[1] + "@login.sipresisi.com", password: process.env.PW}))' "<test-username>" | curl -s -o /dev/null -w '%{http_code}\n' "$SUPABASE_URL/auth/v1/token?grant_type=password" -H "apikey: <anon-key>" -H 'content-type: application/json' -d @-
 ```
 
 (Use a test username made of letters and digits only; other characters are
@@ -134,7 +152,8 @@ username and password. Test one admin and one operator: sign in, edit a record,
 see the change appear on the other device, change a password.
 
 *Way back:* redeploy the previous commit. Passwords changed since the merge
-return to their old values, because the old login uses the old hash.
+return to their old values, because the old login uses the old hash. Accounts
+created since the merge cannot sign in to the old app.
 
 **5. Wait at least one working day.** Accounts that have not signed in yet:
 
@@ -188,13 +207,17 @@ The checks below start a local Supabase (Docker and the Supabase CLI) and never
 touch the real project. Run them one at a time, since they share one database:
 
 ```bash
-npm run verify:auth-login            # usernames, old password hashes, no sign-up
-npm run verify:auth-rls prepared     # who may read and write what
-npm run verify:auth-server           # account migration and admin endpoints
-npm run verify:auth-store prepared   # sign-in, sessions, realtime, sign-out
-npx tsx scripts/verify-egress-sql.ts # Rekap/search SQL against the browser logic
-npm run auth:stop                    # stop the local Supabase
+npm run verify:auth-login
+npm run verify:auth-rls prepared
+npm run verify:auth-server
+npm run verify:auth-store prepared
+npx tsx scripts/verify-egress-sql.ts
+npm run auth:stop
 ```
+
+In order: usernames and old password hashes; who may read and write what; account
+migration and admin endpoints; sign-in, sessions and realtime; Rekap/search SQL
+against the browser logic; stop the local Supabase.
 
 `verify:sync`, `verify:cross` and `verify-register-crud.ts` write test rows, so
 they accept only a localhost URL. They and the other `verify-*` scripts that
