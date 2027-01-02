@@ -269,10 +269,10 @@ as $$
            group by import_batch_id) t;
 $$;
 
-grant execute on function public.app_js_trim(text) to anon, authenticated;
-grant execute on function public.app_rekap_page(jsonb, text, text, text, text, integer, integer) to anon, authenticated;
-grant execute on function public.app_search_records(text, integer) to anon, authenticated;
-grant execute on function public.app_import_edited_counts() to anon, authenticated;
+grant execute on function public.app_js_trim(text) to authenticated;
+grant execute on function public.app_rekap_page(jsonb, text, text, text, text, integer, integer) to authenticated;
+grant execute on function public.app_search_records(text, integer) to authenticated;
+grant execute on function public.app_import_edited_counts() to authenticated;
 
 -- 12. Status kesiapan database (satu panggilan RPC) -------------------------
 create or replace function public.app_db_status()
@@ -295,7 +295,7 @@ as $$
                where table_schema = 'public' and table_name = 'records' and column_name = 'dedup_key')
       and exists (select 1 from information_schema.columns
                where table_schema = 'public' and table_name = 'records' and column_name = 'import_batch_id'),
-    'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null,
+    'auth_rpc',      to_regprocedure('public.app_current_user()') is not null,
     'records_page_rpc',
       to_regprocedure('public.app_records_page(text,text,text,text,text,integer,integer)') is not null,
     'egress_rpc',
@@ -305,7 +305,7 @@ as $$
   );
 $$;
 
-grant execute on function public.app_db_status() to anon, authenticated;
+grant execute on function public.app_db_status() to authenticated;
 -- <<< EGRESS-RPC
 
 -- Minta PostgREST memuat ulang daftar fungsi.

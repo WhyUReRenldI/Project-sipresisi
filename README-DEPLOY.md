@@ -50,7 +50,8 @@ browser data is left untouched so the migration can be retried.
    grants, sign-in functions, rekap table, delete guard
    trigger, realtime publication, then the catalog + initial admin).
    The same file is available inside the app at **Database & SQL** with a
-   copy button, and as separate `01_schema.sql` / `02_seed_catalog.sql`.
+   copy button. The separate files must be run in order: `01_schema.sql`,
+   `03_auth_prepare.sql`, `04_auth_lockdown.sql`, `02_seed_catalog.sql`.
 3. Create the first login. In Supabase → Authentication, turn off "Allow new
    users to sign up" and "Allow anonymous sign-ins" first, then:
 
@@ -167,6 +168,32 @@ select u.name, u.email, u.role, u.auth_id is not null as copied
 Replace weak or default passwords in User Management, `admin1` first. Only then
 continue with the lockdown release.
 
+**6. Lock the database.** Merge the lockdown pull request, ask everyone to
+refresh, then run `supabase/sql/04_auth_lockdown.sql` in the SQL Editor. It
+stops without changing anything if no admin account has been copied, if two
+usernames are the same, or if anonymous access would remain.
+
+Check it with the public key alone. This must print `42501` ("permission
+denied"), never rows:
+
+```bash
+curl -s "https://<project-ref>.supabase.co/rest/v1/records?select=id&limit=1" -H "apikey: <anon-key>"
+```
+
+Then sign in as an admin and an operator, edit a record on one device and watch
+it appear on the other.
+
+*Way back (emergency only):* run `supabase/sql/90_auth_rollback.sql`. It
+**reopens public access to every record**; run `04_auth_lockdown.sql` again as
+soon as possible.
+
+From now on, new tables and functions are closed until you grant them to
+`authenticated`, and tables also need a policy.
+
+**7. After a stable week**, remove the old login in a separate change: drop
+`app_login`, `app_set_password` and `users.password_hash`. Step 6 can then no
+longer be rolled back to the old app.
+
 ### Existing database: egress update
 
 Databases that are already running only need
@@ -209,14 +236,17 @@ touch the real project. Run them one at a time, since they share one database:
 ```bash
 npm run verify:auth-login
 npm run verify:auth-rls prepared
+npm run verify:auth-rls locked
+npm run verify:auth-rls fresh
 npm run verify:auth-server
 npm run verify:auth-store prepared
+npm run verify:auth-store locked
 npx tsx scripts/verify-egress-sql.ts
 npm run auth:stop
 ```
 
-In order: usernames and old password hashes; who may read and write what; account
-migration and admin endpoints; sign-in, sessions and realtime; Rekap/search SQL
+In order: usernames and old password hashes; who may read and write what
+at each stage and on a fresh install; account migration and admin endpoints; sign-in, sessions and realtime; Rekap/search SQL
 against the browser logic; stop the local Supabase.
 
 `verify:sync`, `verify:cross` and `verify-register-crud.ts` write test rows, so

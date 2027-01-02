@@ -295,10 +295,10 @@ delete from public.records
     or id like 'sys_reg_%'
     or id like 'sys_regfields_%';
 
--- 10. RLS + policy ----------------------------------------------------------
--- Aplikasi ini memakai login internal (bukan Supabase Auth) dengan anon key,
--- sehingga akses penuh dibuka untuk role anon/authenticated. Perketat policy
--- ini bila nanti aplikasi dipindah ke Supabase Auth.
+-- 10. RLS -------------------------------------------------------------------
+-- Hanya dinyalakan di sini. Policy dan izin diatur 03_auth_prepare.sql dan
+-- 04_auth_lockdown.sql (sudah termasuk di install.sql). Tanpa keduanya tidak
+-- ada yang bisa membaca data lewat API pada database baru.
 alter table public.users         enable row level security;
 alter table public.registers     enable row level security;
 alter table public.fields        enable row level security;
@@ -307,39 +307,9 @@ alter table public.import_batches enable row level security;
 alter table public.audit_logs    enable row level security;
 alter table public.rekap_configs enable row level security;
 
-drop policy if exists "app_anon_all_users" on public.users;
-create policy "app_anon_all_users" on public.users
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_registers" on public.registers;
-create policy "app_anon_all_registers" on public.registers
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_fields" on public.fields;
-create policy "app_anon_all_fields" on public.fields
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_records" on public.records;
-create policy "app_anon_all_records" on public.records
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_import_batches" on public.import_batches;
-create policy "app_anon_all_import_batches" on public.import_batches
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_audit_logs" on public.audit_logs;
-create policy "app_anon_all_audit_logs" on public.audit_logs
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "app_anon_all_rekap_configs" on public.rekap_configs;
-create policy "app_anon_all_rekap_configs" on public.rekap_configs
-  for all to anon, authenticated using (true) with check (true);
-
-grant usage on schema public to anon, authenticated;
-grant select, insert, update, delete on all tables in schema public to anon, authenticated;
-
 -- 10b. Keamanan akun ---------------------------------------------------------
--- Password TIDAK disimpan plaintext dan TIDAK bisa dibaca anon key.
+-- Login memakai Supabase Auth. password_hash, app_login, dan app_set_password
+-- hanya tersisa untuk memindahkan akun lama dan untuk jalan mundur.
 alter table public.users add column if not exists password_hash text;
 
 -- Backfill hash dari kolom password lama (plaintext) bila masih ada.
@@ -382,10 +352,7 @@ as $$
    limit 1;
 $$;
 
-grant execute on function public.app_login(text, text) to anon, authenticated;
-
--- Ganti / set password (hash dibuat di server). Dipakai saat admin membuat
--- akun baru atau mengganti password dari menu User Management.
+-- Ganti / set password versi lama. Tidak bisa dipanggil dari browser.
 create or replace function public.app_set_password(p_user_id text, p_new_password text)
 returns boolean
 language plpgsql
@@ -404,19 +371,7 @@ begin
 end;
 $$;
 
-grant execute on function public.app_set_password(text, text) to anon, authenticated;
-
--- Kolom rahasia dicabut dari anon/authenticated: hash tidak bisa dibaca,
--- dan password tidak bisa diubah lewat REST biasa (harus lewat RPC di atas).
-revoke select on public.users from anon, authenticated;
-revoke insert, update on public.users from anon, authenticated;
-grant select (id, name, email, role, nrp, department, avatar, created_at, updated_at)
-  on public.users to anon, authenticated;
-grant insert (id, name, email, role, nrp, department, avatar)
-  on public.users to anon, authenticated;
-grant update (name, email, role, nrp, department, avatar)
-  on public.users to anon, authenticated;
-grant delete on public.users to anon, authenticated;
+revoke execute on function public.app_set_password(text, text) from public, anon, authenticated;
 
 -- Hapus kolom password lama (plaintext) setelah hash terisi.
 alter table public.users drop column if exists password;
@@ -438,7 +393,7 @@ create or replace function public.app_records_page(
 returns jsonb
 language plpgsql
 stable
-security definer
+security invoker
 set search_path = public
 as $$
 declare
@@ -517,8 +472,6 @@ begin
 end;
 $$;
 
-grant execute on function public.app_records_page(text, text, text, text, text, integer, integer)
-  to anon, authenticated;
 
 -- 11. Statistik database (dipakai halaman "Database & SQL") -----------------
 create or replace view public.v_database_stats
@@ -552,7 +505,6 @@ select r.code,
  group by r.code, r.name, r.category, r.display_order
  order by r.display_order;
 
-grant select on public.v_database_stats, public.v_register_stats to anon, authenticated;
 
 -- >>> EGRESS-RPC (disalin ke supabase/migrations/20270101000000_egress_rpc.sql)
 -- 11b. Rekap, pencarian global & riwayat impor di server ---------------------
@@ -825,10 +777,10 @@ as $$
            group by import_batch_id) t;
 $$;
 
-grant execute on function public.app_js_trim(text) to anon, authenticated;
-grant execute on function public.app_rekap_page(jsonb, text, text, text, text, integer, integer) to anon, authenticated;
-grant execute on function public.app_search_records(text, integer) to anon, authenticated;
-grant execute on function public.app_import_edited_counts() to anon, authenticated;
+grant execute on function public.app_js_trim(text) to authenticated;
+grant execute on function public.app_rekap_page(jsonb, text, text, text, text, integer, integer) to authenticated;
+grant execute on function public.app_search_records(text, integer) to authenticated;
+grant execute on function public.app_import_edited_counts() to authenticated;
 
 -- 12. Status kesiapan database (satu panggilan RPC) -------------------------
 create or replace function public.app_db_status()
@@ -851,7 +803,7 @@ as $$
                where table_schema = 'public' and table_name = 'records' and column_name = 'dedup_key')
       and exists (select 1 from information_schema.columns
                where table_schema = 'public' and table_name = 'records' and column_name = 'import_batch_id'),
-    'auth_rpc',      to_regprocedure('public.app_login(text,text)') is not null,
+    'auth_rpc',      to_regprocedure('public.app_current_user()') is not null,
     'records_page_rpc',
       to_regprocedure('public.app_records_page(text,text,text,text,text,integer,integer)') is not null,
     'egress_rpc',
@@ -861,7 +813,7 @@ as $$
   );
 $$;
 
-grant execute on function public.app_db_status() to anon, authenticated;
+grant execute on function public.app_db_status() to authenticated;
 -- <<< EGRESS-RPC
 
 -- Selesai. Lanjutkan dengan 02_seed_catalog.sql (katalog awal + akun admin).

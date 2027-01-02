@@ -9,14 +9,14 @@
 -- Tidak ada data entri register yang di-seed. Aman dijalankan berulang
 -- (on conflict do nothing) sehingga tidak menimpa data yang sudah ada.
 --
--- PENTING: akun admin awal memakai password default. Segera ganti lewat
--- menu User Management, atau langsung:
---   select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');
+-- Akun admin awal belum punya password. Buat loginnya dengan:
+--   npx tsx scripts/migrate-auth-users.ts --bootstrap-admin --apply
+-- (lihat README-DEPLOY.md).
 -- ============================================================================
 
 -- 1. Akun awal -------------------------------------------------------------
-insert into public.users (id, name, email, role, nrp, department, password_hash) values
-  ('u_admin1', 'Administrator Utama Reskrim', 'admin1', 'ADMIN', '80010001', 'Mabes / Bag Binopsnal Ditreskrimum', extensions.crypt('admin', extensions.gen_salt('bf')))
+insert into public.users (id, name, email, role, nrp, department) values
+  ('u_admin1', 'Administrator Utama Reskrim', 'admin1', 'ADMIN', '80010001', 'Mabes / Bag Binopsnal Ditreskrimum')
 on conflict do nothing;
 
 -- 2. Katalog register ------------------------------------------------------

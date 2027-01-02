@@ -19,12 +19,7 @@ import { SEED_ADMIN } from './seedAdmin';
 
 // Akun admin awal hanya ada di skrip build (tidak ikut ke bundle browser).
 // Database yang sudah berisi akun tidak terpengaruh (on conflict do nothing).
-const SEED_USERS = [
-  {
-    ...SEED_ADMIN,
-    password: process.env.SEED_ADMIN_PASSWORD || 'admin',
-  },
-];
+const SEED_USERS = [SEED_ADMIN];
 
 const here = dirname(fileURLToPath(import.meta.url));
 const outPath = resolve(here, '../supabase/sql/02_seed_catalog.sql');
@@ -53,9 +48,9 @@ lines.push(`--   ${INITIAL_REGISTERS.length} register, ${INITIAL_FIELDS.length} 
 lines.push('-- Tidak ada data entri register yang di-seed. Aman dijalankan berulang');
 lines.push('-- (on conflict do nothing) sehingga tidak menimpa data yang sudah ada.');
 lines.push('--');
-lines.push('-- PENTING: akun admin awal memakai password default. Segera ganti lewat');
-lines.push("-- menu User Management, atau langsung:");
-lines.push("--   select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');");
+lines.push('-- Akun admin awal belum punya password. Buat loginnya dengan:');
+lines.push('--   npx tsx scripts/migrate-auth-users.ts --bootstrap-admin --apply');
+lines.push('-- (lihat README-DEPLOY.md).');
 lines.push('-- ============================================================================');
 lines.push('');
 
@@ -63,13 +58,13 @@ lines.push('');
 lines.push('-- 1. Akun awal -------------------------------------------------------------');
 for (const part of chunk(SEED_USERS, 20)) {
   lines.push(
-    'insert into public.users (id, name, email, role, nrp, department, password_hash) values'
+    'insert into public.users (id, name, email, role, nrp, department) values'
   );
   lines.push(
     part
       .map(
         (u) =>
-          `  (${s(u.id)}, ${s(u.name)}, ${s(u.email)}, ${s(u.role)}, ${s(u.nrp)}, ${s(u.department)}, extensions.crypt(${s(u.password ?? '')}, extensions.gen_salt('bf')))`
+          `  (${s(u.id)}, ${s(u.name)}, ${s(u.email)}, ${s(u.role)}, ${s(u.nrp)}, ${s(u.department)})`
       )
       .join(',\n')
   );
@@ -141,10 +136,10 @@ writeFileSync(outPath, lines.join('\n'), 'utf-8');
 // memakai sumber yang sama tanpa bergantung pada import ?raw milik Vite.
 const schemaPath = resolve(here, '../supabase/sql/01_schema.sql');
 const baseSchemaText = readFileSync(schemaPath, 'utf-8');
-// Login baru ikut ditempel di akhir skema: menjalankan ulang skema dari halaman
-// Database tidak boleh membuka lagi penulisan akun dari browser.
+// Skema lengkap berakhir dalam keadaan terkunci, juga bila dijalankan ulang.
 const authPrepareText = readFileSync(resolve(here, '../supabase/sql/03_auth_prepare.sql'), 'utf-8');
-const schemaText = `${baseSchemaText}\n${authPrepareText}`;
+const authLockdownText = readFileSync(resolve(here, '../supabase/sql/04_auth_lockdown.sql'), 'utf-8');
+const schemaText = `${baseSchemaText}\n${authPrepareText}\n${authLockdownText}`;
 const seedText = readFileSync(outPath, 'utf-8');
 const modulePath = resolve(here, '../src/lib/sqlText.ts');
 writeFileSync(
@@ -206,6 +201,7 @@ writeFileSync(
 
 // Peralihan ke Supabase Auth (lihat README-DEPLOY.md untuk urutannya).
 writeFileSync(resolve(migrationsDir, '20270102000000_auth_prepare.sql'), authPrepareText, 'utf-8');
+writeFileSync(resolve(migrationsDir, '20270103000000_auth_lockdown.sql'), authLockdownText, 'utf-8');
 
 const bytes = Buffer.byteLength(lines.join('\n'));
 console.log(
