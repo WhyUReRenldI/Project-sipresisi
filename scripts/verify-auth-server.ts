@@ -4,6 +4,7 @@
  *
  * Jalankan: npx tsx scripts/verify-auth-server.ts
  */
+import { createServer as createHttpServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -172,6 +173,32 @@ addUser('tanpa_auth', 'belum.pindah', null);
 await status('mengubah profil yang belum punya akun masuk', 200, call(admin, 'PATCH', '/tanpa_auth', { department: 'X' }));
 await status('memberi password pada profil itu', 200, call(admin, 'PATCH', '/tanpa_auth', { password: 'sandi-pertama' }));
 check('profil itu bisa masuk', await canSignIn('belum.pindah', 'sandi-pertama'));
+
+// Auth menyimpan username baru tetapi jawabannya hilang di jalan.
+let dropped = 0;
+const proxy = createHttpServer(async (req, res) => {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  const { host, connection, 'content-length': _length, ...headers } = req.headers as Record<string, string>;
+  const upstream = await fetch(`${stack.url}${req.url}`, {
+    method: req.method, headers, body: chunks.length ? Buffer.concat(chunks) : undefined,
+  });
+  const body = await upstream.text();
+  if (req.method === 'PUT' && dropped++ === 0) return void req.socket.destroy();
+  res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }).end(body);
+}).listen(0, '127.0.0.1');
+await new Promise((ok) => proxy.once('listening', ok));
+app.use('/putus', createAdminUsersRouter({ url: `http://127.0.0.1:${(proxy.address() as any).port}`, serviceKey: stack.serviceKey }));
+const operatorPath = `/${ACTORS.operator.id}`;
+const lost = await status('mengganti username, jawaban Auth hilang: 502', 502, call(admin, 'PATCH', operatorPath, { email: 'ganti' }, '/putus'));
+check('pesannya meminta simpan sekali lagi', /sekali lagi/.test(lost?.error), lost?.error);
+await status('disimpan lagi dengan username yang tampil', 200, call(admin, 'PATCH', operatorPath, { email: ACTORS.operator.login }, '/putus'));
+check('username yang tampil bisa dipakai masuk', await canSignIn(ACTORS.operator.login, ACTORS.operator.password));
+check('username yang batal tidak bisa dipakai', !(await canSignIn('ganti', ACTORS.operator.password)));
+const steady = await clientFor('operator');
+await status('menyimpan tanpa mengganti username', 200, call(admin, 'PATCH', operatorPath, { email: ACTORS.operator.login, department: 'Unit 4' }));
+check('sesi user tetap berlaku bila username tidak berubah', !(await steady.auth.refreshSession()).error);
+proxy.close();
 
 // Gagal pada penulisan kedua: penulisan pertama dibatalkan.
 sql(`alter table public.users add constraint uji_gagal check (name <> 'GAGAL')`);
