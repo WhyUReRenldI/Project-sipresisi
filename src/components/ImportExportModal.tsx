@@ -330,6 +330,10 @@ export const ImportExportModal: React.FC = () => {
       if (rawText.trim().startsWith('[') || rawText.trim().startsWith('{')) {
         const parsed = JSON.parse(rawText);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && (parsed.records || parsed.fields || parsed.registers)) {
+          if (store.getCurrentUser()?.role !== 'ADMIN') {
+            alert('File ini adalah backup penuh. Hanya ADMIN yang dapat memulihkan backup.');
+            return;
+          }
           if (confirm('File JSON ini terdeteksi sebagai Full Backup Database! Apakah Anda ingin memulihkan (RESTORE) seluruh data register dan konfigurasi kolom langsung ke pusat data?')) {
             const res = await store.restoreBackup({
               registers: parsed.registers,
@@ -1055,7 +1059,7 @@ export const ImportExportModal: React.FC = () => {
 
             <div className="flex items-center justify-between pt-2">
               <div className="text-xs text-gray-600 font-mono">
-                Di-log oleh akun aktif: <strong className="text-gray-900">{store.getCurrentUser().name}</strong>
+                Di-log oleh akun aktif: <strong className="text-gray-900">{store.getCurrentUser()?.name}</strong>
               </div>
 
               <div className="flex gap-2 font-mono">

@@ -5,15 +5,17 @@
  * Reader  : proses terpisah dengan localStorage kosong; harus melihat baris itu
  *           muncul, lalu hilang — tanpa reload.
  *
- * Jalankan: VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... npx tsx scripts/verify-cross-client.ts
+ * Jalankan: VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-cross-client.ts   (hanya localhost)
  */
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createClient } from '@supabase/supabase-js';
+import { loginToAuthEmail } from '../src/lib/loginEmail';
+import { signInStore, verifyEnv } from './verify-login';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-const URL_ = process.env.VITE_SUPABASE_URL || '';
-const KEY_ = process.env.VITE_SUPABASE_ANON_KEY || '';
+const { url: URL_, key: KEY_, login: LOGIN, password: PASSWORD } = verifyEnv({ writes: true });
 const ROLE = process.env.VERIFY_ROLE || '';
 const MARKER = process.env.VERIFY_MARKER || '';
 
@@ -57,23 +59,13 @@ async function bootstrap() {
   } catch {}
 
   const { store } = await import('../src/services/store');
-  storage.setItem(
-    'app_session_v2',
-    JSON.stringify({
-      userId: 'u_admin1',
-      name: 'Verifikasi Cross-Client',
-      email: 'admin1',
-      role: 'ADMIN',
-      token: 'verify',
-      expiresAt: Date.now() + 60 * 60 * 1000,
-    })
-  );
-  await store.initSupabaseSync();
+  await signInStore(store);
   return { store, storage };
 }
 
 async function runWriter() {
   const { store } = await bootstrap();
+  await store.ensureRegisterRecords('R37');
   const rec = store.createRecord('R37', {
     no_surat: MARKER,
     keterangan: 'Uji lintas klien — aman dihapus',
@@ -136,11 +128,13 @@ function runChild(role: string, marker: string): Promise<{ code: number; out: st
   });
 }
 
-/** Hapus baris uji beserta audit log-nya (hanya id sintetis ini). */
+/** Hapus baris uji (hanya id sintetis ini). Audit log tidak bisa dihapus siapa pun. */
 async function cleanup(marker: string): Promise<void> {
+  const auth = createClient(URL_, KEY_, { auth: { persistSession: false } });
+  const { data } = await auth.auth.signInWithPassword({ email: loginToAuthEmail(LOGIN), password: PASSWORD });
   const headers = {
     apikey: KEY_,
-    Authorization: `Bearer ${KEY_}`,
+    Authorization: `Bearer ${data.session?.access_token}`,
     'Content-Type': 'application/json',
     Prefer: 'return=representation',
   };
@@ -150,10 +144,6 @@ async function cleanup(marker: string): Promise<void> {
   );
   const rows = await res.json().catch(() => []);
   for (const row of Array.isArray(rows) ? rows : []) {
-    await fetch(`${URL_}/rest/v1/audit_logs?record_id=eq.${encodeURIComponent(row.id)}`, {
-      method: 'DELETE',
-      headers,
-    });
     await fetch(`${URL_}/rest/v1/records?id=eq.${encodeURIComponent(row.id)}`, {
       method: 'DELETE',
       headers,
@@ -163,10 +153,6 @@ async function cleanup(marker: string): Promise<void> {
 }
 
 async function main() {
-  if (!URL_ || !KEY_) {
-    console.log('SKIP: set VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY.');
-    process.exit(0);
-  }
   if (ROLE === 'writer') return runWriter();
   if (ROLE === 'reader') return runReader();
 

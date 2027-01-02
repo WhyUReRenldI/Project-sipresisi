@@ -7,13 +7,13 @@
  *
  * Hanya membaca data; tidak menulis apa pun ke database.
  *
- * Jalankan: npx tsx scripts/verify-modal-live.tsx
+ * Jalankan: VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-modal-live.tsx
  */
 
 import { JSDOM } from 'jsdom';
+import { signInStore, verifyEnv } from './verify-login';
 
-const SUPABASE_URL = 'https://hnwmeukrxevvasvayvqu.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_0DEqoqHhoKPcvz83aX-E4Q_lAFXrPAH';
+const { url: SUPABASE_URL, key: SUPABASE_KEY } = verifyEnv({ writes: false });
 
 const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
   url: 'https://sipresisi.test/',
@@ -56,25 +56,8 @@ function check(name: string, ok: boolean, extra = '') {
   if (!ok) failures++;
 }
 
-// --- Sesi login sintetis (tanpa password, hanya identitas) -----------------
-const users = await fetch(`${SUPABASE_URL}/rest/v1/users?select=id,name,email,role&role=eq.ADMIN&limit=1`, {
-  headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` },
-}).then((r) => r.json());
-const admin = (users as any[])[0];
-check('admin ditemukan di DB', !!admin, admin?.email);
-
-dom.window.localStorage.setItem(
-  'app_session_v2',
-  JSON.stringify({
-    userId: admin.id,
-    name: admin.name,
-    email: admin.email,
-    role: admin.role,
-    expiresAt: Date.now() + 3600_000,
-  })
-);
-
-await store.initSupabaseSync();
+(globalThis as any).localStorage = dom.window.localStorage;
+await signInStore(store);
 check('store terhidrasi', store.getRegisters().length > 0, `${store.getRegisters().length} register`);
 
 const container = document.getElementById('root')!;

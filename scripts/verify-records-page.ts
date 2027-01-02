@@ -6,8 +6,10 @@
  *   lokal; skrip tetap jalan dan melaporkan mode yang aktif.
  *
  * Jalankan:
- *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... npx tsx scripts/verify-records-page.ts
+ *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-records-page.ts
  */
+import { signInStore, verifyEnv } from './verify-login';
+
 class MemoryStorage {
   private map = new Map<string, string>();
   getItem(k: string) { return this.map.has(k) ? this.map.get(k)! : null; }
@@ -18,12 +20,7 @@ class MemoryStorage {
   get length() { return this.map.size; }
 }
 
-const URL_ = process.env.VITE_SUPABASE_URL || '';
-const KEY_ = process.env.VITE_SUPABASE_ANON_KEY || '';
-if (!URL_ || !KEY_) {
-  console.log('SKIP: set VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY.');
-  process.exit(0);
-}
+verifyEnv({ writes: false });
 
 try {
   const wsModule: any = await import('ws');
@@ -33,17 +30,6 @@ try {
 }
 
 const storage = new MemoryStorage();
-storage.setItem(
-  'app_session_v2',
-  JSON.stringify({
-    userId: 'u_admin1',
-    name: 'Verifikasi Pagination',
-    email: 'admin1',
-    role: 'ADMIN',
-    token: 'verify',
-    expiresAt: Date.now() + 60 * 60 * 1000,
-  })
-);
 (globalThis as any).localStorage = storage;
 (globalThis as any).window = {
   addEventListener() {},
@@ -55,7 +41,7 @@ storage.setItem(
   removeEventListener() {},
   visibilityState: 'visible',
 };
-(globalThis as any).navigator = { onLine: true };
+Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true });
 
 const db = await import('../src/lib/supabase');
 const { store } = await import('../src/services/store');
@@ -110,7 +96,7 @@ function localExpected(
 }
 
 async function main() {
-  await store.initSupabaseSync();
+  await signInStore(store);
   check('store terinisialisasi', store.isInitialized(), store.getSyncState().lastError || '');
   check('fitur recordsPage terdeteksi', true, JSON.stringify(db.getSchemaFeatures()));
   check(

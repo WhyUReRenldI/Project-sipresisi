@@ -197,9 +197,9 @@ export const DatabaseView: React.FC = () => {
             <div className="rounded-lg bg-gray-50 border border-gray-200 p-3">
               <div className="text-gray-500 text-[10px] uppercase">Login aman (RPC)</div>
               <div className={health?.authReady ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
-                {health?.authReady ? 'app_login aktif' : 'Belum terpasang'}
+                {health?.authReady ? 'Login aktif' : 'Belum terpasang'}
               </div>
-              <div className="text-gray-400 text-[10px]">Password = hash bcrypt di server</div>
+              <div className="text-gray-400 text-[10px]">Password dikelola Supabase Auth</div>
             </div>
           </div>
 

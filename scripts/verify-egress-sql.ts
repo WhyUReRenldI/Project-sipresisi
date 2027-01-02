@@ -3,44 +3,26 @@
  *
  * Mengisi data acak (kasus berantai, rujukan nomor, LP ganda, data terhapus)
  * lalu membandingkan app_rekap_page / app_search_records dengan perhitungan
- * lama di browser. MENULIS DATA, jadi hanya mau jalan ke PostgREST lokal.
+ * lama di browser. MENULIS DATA, jadi memakai Supabase lokal (butuh Docker).
  *
- * Jalankan: POSTGREST_URL=http://127.0.0.1:55433 ROWS=2000 SEED=42 npx tsx scripts/verify-egress-sql.ts
+ * Jalankan: ROWS=2000 SEED=42 npx tsx scripts/verify-egress-sql.ts
  */
-import { createServer } from 'node:http';
+import { ACTORS, ensureStack, resetDb, seedActors, serviceClient, sql, type Stage } from './auth-test-stack';
 
-const API = new URL(process.env.POSTGREST_URL || 'http://127.0.0.1:55433');
-if (!['127.0.0.1', 'localhost', '[::1]'].includes(API.hostname)) {
-  console.error('DITOLAK: skrip ini menulis data uji dan hanya boleh ke localhost.');
-  process.exit(1);
-}
 const ROWS = Number(process.env.ROWS || 2000);
-
-// supabase-js memanggil /rest/v1/*; PostgREST lokal melayani di akar.
-const proxy = createServer((req, res) => {
-  const chunks: Buffer[] = [];
-  req.on('data', (c) => chunks.push(c));
-  req.on('end', async () => {
-    const headers: Record<string, string> = {};
-    for (const k of ['content-type', 'prefer', 'accept', 'range', 'range-unit']) {
-      if (req.headers[k]) headers[k] = String(req.headers[k]);
-    }
-    const up = await fetch(new URL(req.url!.replace('/rest/v1', ''), API), {
-      method: req.method,
-      headers,
-      body: chunks.length ? Buffer.concat(chunks) : undefined,
-    });
-    res.statusCode = up.status;
-    for (const k of ['content-type', 'content-range']) {
-      const v = up.headers.get(k);
-      if (v) res.setHeader(k, v);
-    }
-    res.end(Buffer.from(await up.arrayBuffer()));
-  });
-});
-await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', () => r()));
-process.env.VITE_SUPABASE_URL = `http://127.0.0.1:${(proxy.address() as any).port}`;
-process.env.VITE_SUPABASE_ANON_KEY = 'lokal';
+const STAGE = (process.env.STAGE || 'prepared') as Stage;
+const stack = await ensureStack();
+await resetDb(STAGE);
+if (STAGE !== 'locked') await seedActors();
+const service = serviceClient();
+process.env.VITE_SUPABASE_URL = stack.url;
+process.env.VITE_SUPABASE_ANON_KEY = stack.anonKey;
+const memory = new Map<string, string>();
+(globalThis as any).localStorage = {
+  getItem: (k: string) => memory.get(k) ?? null,
+  setItem: (k: string, v: string) => void memory.set(k, v),
+  removeItem: (k: string) => void memory.delete(k),
+};
 
 const { INITIAL_FIELDS, INITIAL_REGISTERS } = await import('../src/data/initialData');
 const { store } = await import('../src/services/store');
@@ -92,17 +74,15 @@ for (let i = 0; i < ROWS; i++) {
     ref_key_value: mode === 1 ? String(prev.values.no_lp || prev.values.no_urut || '-') : null,
   });
 }
-await fetch(new URL('/records?id=neq.x', API), { method: 'DELETE' });
+sql('delete from public.records');
 for (let i = 0; i < rows.length; i += 1000) {
-  const r = await fetch(new URL('/records', API), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(rows.slice(i, i + 1000)),
-  });
-  if (!r.ok) throw new Error(await r.text());
+  const { error } = await service.from('records').insert(rows.slice(i, i + 1000));
+  if (error) throw new Error(error.message);
 }
 
 await store.initSupabaseSync();
+await store.login(ACTORS.admin.login, ACTORS.admin.password);
+for (let i = 0; i < 200 && !store.isInitialized(); i++) await new Promise((r) => setTimeout(r, 50));
 check('RPC hemat egress terpasang', db.getSchemaFeatures().egressRpc);
 
 const s = store as any;
@@ -176,7 +156,6 @@ check('nomor urut berikutnya sama dengan data penuh', light === store.getRegiste
 s.loadedRegisterIds.clear();
 s.state.records = [];
 
-s.getCurrentUser = () => ({ id: 'u1', name: 'Uji', email: 'uji', role: 'ADMIN' });
 const row = (n: number) => ({ no_lp: `LP/IMPOR/${n}`, no_urut: String(90000 + n), _sequence_number: 90000 + n });
 const imp1 = await store.importRecordsBulk('B1', [row(1), row(2), row(3)]);
 check('impor baru', imp1.success && imp1.count === 3, imp1.message);
@@ -185,8 +164,8 @@ check('impor melewati duplikat', imp2.count === 1 && imp2.skipped === 1, imp2.me
 check('hitungan edit batch', (await store.fetchImportBatchEditedCount(imp1.batchId!)) === 0);
 const undo = await store.undoImportBatch(imp1.batchId!);
 check('undo impor tanpa mengunduh data', undo.success && undo.count === 3, undo.message);
-const left = await (await fetch(new URL(`/records?select=id&deleted_at=is.null&import_batch_id=eq.${imp1.batchId}`, API))).json();
-check('data batch benar-benar terhapus', left.length === 0);
+const left = sql(`select count(*) from public.records where deleted_at is null and import_batch_id = '${imp1.batchId}'`);
+check('data batch benar-benar terhapus', left === '0', left);
 const imp3 = await store.importRecordsBulk('B1', [row(2)]);
 check('nomor bisa diimpor lagi setelah undo', imp3.count === 1, imp3.message);
 
