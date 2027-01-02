@@ -2,7 +2,7 @@
  * Reproduksi bug "ketikan hilang" pada jalur aplikasi sebenarnya:
  * RegisterView asli + store asli + polling Supabase sungguhan.
  *
- * Yang diuji: buka form NEW DATA ENTRY, ketik, lalu biarkan polling
+ * Yang diuji: buka form TAMBAH DATA, ketik, lalu biarkan polling
  * (5 detik) dan hydrate (refresh penuh) berjalan — ketikan harus tetap ada.
  *
  * Hanya membaca data; tidak menulis apa pun ke database.
@@ -68,10 +68,10 @@ await act(async () => {
 });
 await act(async () => { await new Promise((r) => setTimeout(r, 300)); });
 
-// Klik "NEW DATA ENTRY"
+// Klik "TAMBAH DATA"
 const buttons = Array.from(container.querySelectorAll('button')) as HTMLButtonElement[];
-const newBtn = buttons.find((b) => (b.textContent || '').toUpperCase().includes('NEW DATA ENTRY'));
-check('tombol NEW DATA ENTRY ada', !!newBtn, (newBtn?.textContent || '').trim());
+const newBtn = buttons.find((b) => (b.textContent || '').toUpperCase().includes('TAMBAH DATA'));
+check('tombol TAMBAH DATA ada', !!newBtn, (newBtn?.textContent || '').trim());
 
 await act(async () => {
   newBtn!.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));

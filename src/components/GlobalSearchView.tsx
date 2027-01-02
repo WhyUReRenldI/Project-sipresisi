@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Search, BookOpen, ArrowRight, CornerDownRight, Database, CheckCircle2, Loader2 } from 'lucide-react';
+import { Search } from 'lucide-react';
 import { store, GlobalSearchResult } from '../services/store';
 import { SearchResult } from '../types';
+import { Notice, PageHead, Spinner, formatCount } from './ui';
 
 interface GlobalSearchViewProps {
   onSelectRegisterRecord: (registerCode: string, recordId: string) => void;
@@ -9,6 +10,18 @@ interface GlobalSearchViewProps {
 
 const MAX_RESULTS = 100;
 const EMPTY_RESULT: GlobalSearchResult = { results: [], total: 0, truncated: false };
+
+const Highlight: React.FC<{ text: string; query: string }> = ({ text, query }) => {
+  const at = query ? text.toLowerCase().indexOf(query.toLowerCase()) : -1;
+  if (at < 0) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, at)}
+      <mark>{text.slice(at, at + query.length)}</mark>
+      {text.slice(at + query.length)}
+    </>
+  );
+};
 
 export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
   onSelectRegisterRecord,
@@ -68,145 +81,87 @@ export const GlobalSearchView: React.FC<GlobalSearchViewProps> = ({
     groupedResults[res.registerCode].push(res);
   });
 
-  return (
-    <div className="p-6 space-y-6 max-w-6xl mx-auto">
-      {/* Header */}
-      <div className="border-b border-gray-200 pb-4">
-        <div className="flex items-center gap-2">
-          <h1 className="text-2xl font-bold tracking-tight text-[#1a1c1e]">
-            Global Search & Cross-Registry Extraction
-          </h1>
-          <span className="bg-blue-500/10 px-2 py-0.5 text-[10px] font-bold text-blue-600 rounded border border-blue-200 font-mono">
-            37 Registers Index
-          </span>
-        </div>
-        <p className="mt-1 text-xs text-gray-500 font-medium">
-          Global index query across names, document numbers, police report numbers, suspects, and custom fields.
-        </p>
-      </div>
+  const groups = Object.entries(groupedResults);
+  const status = !query.trim()
+    ? 'Ketik kata kunci untuk mulai mencari.'
+    : isSearching
+      ? 'Mencari…'
+      : error
+        ? ''
+        : search.total === 0
+          ? `Tidak ada hasil untuk "${debouncedQuery}". Coba kata yang lebih pendek, atau sebagian nomor saja.`
+          : search.truncated
+            ? `${formatCount(search.total)} hasil. Menampilkan ${formatCount(results.length)} pertama; perjelas kata kunci untuk mempersempit.`
+            : `${formatCount(search.total)} hasil di ${groups.length} register`;
 
-      {/* Search Input Box */}
-      <div className="relative shadow-xs rounded-xl bg-white border border-gray-300 p-2 flex items-center">
-        <Search className="h-5 w-5 text-blue-600 ml-3 shrink-0" />
+  return (
+    <div>
+      <PageHead
+        title="Cari"
+        description="Mencari di semua register sekaligus: nama, nomor LP, nomor surat, tersangka."
+      />
+
+      <div className="find mt-5">
+        <Search className="h-5 w-5 shrink-0" />
         <input
           type="text"
+          autoFocus
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search by reporter name, suspect, LP number, or key term..."
-          className="w-full bg-transparent px-4 py-2 text-xs font-bold text-[#1a1c1e] outline-none placeholder:font-normal placeholder:text-gray-400"
-          autoFocus
+          placeholder="Nama, nomor LP, atau kata kunci"
+          aria-label="Kata kunci"
         />
+        {isSearching && <Spinner />}
         {query && (
-          <button
-            onClick={() => setQuery('')}
-            className="text-xs font-bold font-mono text-gray-400 hover:text-gray-700 mr-3"
-          >
-            CLEAR
+          <button type="button" className="btn-link" onClick={() => setQuery('')}>
+            Hapus
           </button>
         )}
       </div>
 
-      {/* Search Stats */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-gray-500">
-        <span className="flex items-center gap-2">
-          {isSearching ? (
-            <>
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
-              Mencari...
-            </>
-          ) : (
-            <>
-              Matching records: <strong className="text-gray-900 font-bold">{search.total}</strong> entries found for keyword "{debouncedQuery}"
-            </>
-          )}
-        </span>
-        <span>
-          {search.truncated
-            ? `Menampilkan ${results.length} hasil pertama — perjelas kata kunci`
-            : 'Registry Index: Active'}
-        </span>
-      </div>
+      <p className="muted mt-3.5" aria-live="polite">
+        {status}
+      </p>
+      {error && <Notice type="error">{error}</Notice>}
 
-      {/* Results List Grouped by Register */}
-      <div className="space-y-6">
-        {error ? (
-          <div className="p-12 text-center rounded-xl border border-red-200 bg-red-50">
-            <p className="font-bold text-red-700 text-xs">{error}</p>
+      {groups.map(([regCode, items]) => (
+        <section key={regCode} className="panel mt-5">
+          <div className="flex items-center justify-between gap-3 px-5 py-3.5">
+            <h2 className="flex items-center gap-2.5 font-semibold">
+              <span className="chip">{regCode}</span>
+              {items[0]?.registerName || regCode}
+            </h2>
+            <span className="muted shrink-0 text-xs">{items.length} hasil</span>
           </div>
-        ) : Object.keys(groupedResults).length === 0 ? (
-          <div className="p-12 text-center rounded-xl border border-gray-200 bg-white">
-            <Database className="mx-auto h-10 w-10 text-gray-300 mb-2" />
-            <p className="font-bold text-gray-700 text-xs">No matching database records found</p>
-            <p className="text-xs text-gray-400 mt-1">
-              Try alternative keywords like "Budi", "LP", "Andi", "001", or "Fajar".
-            </p>
-          </div>
-        ) : (
-          Object.entries(groupedResults).map(([regCode, items]) => {
-            const regName = items[0]?.registerName || regCode;
-
+          {items.map((item, idx) => {
+            const others = Object.entries(item.recordValues)
+              .filter(([k, v]) => k !== item.fieldKey && !k.startsWith('_') && v)
+              .map(([, v]) => String(v))
+              .join(', ');
             return (
-              <div
-                key={regCode}
-                className="rounded-xl border border-gray-200 bg-white shadow-xs overflow-hidden"
+              <button
+                key={idx}
+                type="button"
+                className="hit"
+                onClick={() => onSelectRegisterRecord(regCode, item.recordId)}
               >
-                {/* Register Group Header */}
-                <div className="bg-[#141414] px-4 py-3 text-white flex items-center justify-between border-b border-[#2d2d2d]">
-                  <div className="flex items-center gap-2">
-                    <span className="rounded bg-blue-500 px-2 py-0.5 text-xs font-bold text-white font-mono">
-                      {regCode}
-                    </span>
-                    <span className="text-xs font-bold tracking-tight">{regName}</span>
-                  </div>
-                  <span className="text-xs text-blue-400 font-mono font-bold">
-                    {items.length} Matches
+                <span className="min-w-0">
+                  <span className="muted text-xs">{item.fieldLabel}</span>{' '}
+                  <span className="font-medium">
+                    <Highlight text={String(item.value)} query={debouncedQuery} />
                   </span>
-                </div>
-
-                {/* Matches Table */}
-                <div className="divide-y divide-gray-100">
-                  {items.map((item, idx) => (
-                    <div
-                      key={idx}
-                      onClick={() => onSelectRegisterRecord(regCode, item.recordId)}
-                      className="p-4 hover:bg-blue-50/70 cursor-pointer transition flex flex-col md:flex-row md:items-center justify-between gap-3 group"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <CornerDownRight className="h-4 w-4 text-blue-600 shrink-0" />
-                          <span className="text-xs font-bold text-gray-800">
-                            {item.fieldLabel} ({item.fieldKey}):
-                          </span>
-                          <span className="rounded bg-blue-50 px-2 py-0.5 text-xs font-bold text-blue-900 border border-blue-200 font-mono">
-                            {item.value}
-                          </span>
-                        </div>
-
-                        {/* Preview other values of the record */}
-                        <div className="pl-6 text-[11px] text-gray-500 flex flex-wrap gap-x-4 gap-y-1 font-mono">
-                          {Object.entries(item.recordValues).map(([k, v]) => {
-                            if (k === item.fieldKey || !v) return null;
-                            return (
-                              <span key={k}>
-                                <strong className="text-gray-700">{k}:</strong> {String(v)}
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1 text-xs font-bold text-blue-600 group-hover:translate-x-1 transition-transform shrink-0 font-mono">
-                        <span>VIEW RECORD</span>
-                        <ArrowRight className="h-4 w-4" />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
+                  {others && (
+                    <span className="muted mt-1 line-clamp-2 text-xs">
+                      <Highlight text={others} query={debouncedQuery} />
+                    </span>
+                  )}
+                </span>
+                <span className="font-medium text-brand-dark">Buka data</span>
+              </button>
             );
-          })
-        )}
-      </div>
+          })}
+        </section>
+      ))}
     </div>
   );
 };

@@ -1,46 +1,60 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  LayoutDashboard,
-  TableProperties,
-  Search,
-  Settings,
-  History,
-  Users,
-  FileSpreadsheet,
-  ChevronRight,
-  ChevronDown,
   BookOpen,
+  ChevronRight,
   FolderPlus,
+  Home,
+  PanelLeft,
+  Search,
   SlidersHorizontal,
-  Database as DatabaseIcon,
+  Table2,
+  X,
 } from 'lucide-react';
 import { store, subscribeStore } from '../services/store';
+import { Register } from '../types';
 import { t } from '../utils/i18n';
+import { Logo } from './Logo';
+import { shortRegisterName } from './ui';
 
 interface SidebarProps {
   activeView: string;
   onSelectView: (view: string) => void;
   selectedRegisterCode?: string;
   onSelectRegister: (code: string) => void;
-  isOpen?: boolean;
-  onCloseMobile?: () => void;
+  isRail: boolean;
+  onToggleRail: () => void;
+  isMobile: boolean;
+  isOpen: boolean;
+  onCloseMobile: () => void;
 }
+
+type GroupId = 'main' | 'extra' | 'admin';
+
+const ADMIN_VIEWS = ['column_config', 'rekap_settings', 'audit', 'users', 'import_export', 'database'];
 
 export const Sidebar: React.FC<SidebarProps> = ({
   activeView,
   onSelectView,
   selectedRegisterCode,
   onSelectRegister,
-  isOpen = false,
+  isRail,
+  onToggleRail,
+  isMobile,
+  isOpen,
   onCloseMobile,
 }) => {
-  const [bGroupOpen, setBGroupOpen] = useState(true);
-  const [rGroupOpen, setRGroupOpen] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Record<GroupId, boolean>>({
+    main: true,
+    extra: false,
+    admin: false,
+  });
+  const [fly, setFly] = useState<{ id: GroupId; top: number } | null>(null);
+  const flyRef = useRef<HTMLDivElement>(null);
   const [, setTick] = useState(0);
 
   useEffect(() => {
-    const unsub = subscribeStore(() => setTick((t) => t + 1));
-    const handleLangChange = () => setTick((t) => t + 1);
+    const unsub = subscribeStore(() => setTick((n) => n + 1));
+    const handleLangChange = () => setTick((n) => n + 1);
     window.addEventListener('language_changed', handleLangChange);
     return () => {
       unsub();
@@ -49,293 +63,217 @@ export const Sidebar: React.FC<SidebarProps> = ({
   }, []);
 
   const registers = store.getRegisters();
-  const bRegisters = registers.filter((r) => r.category === 'B1-B19');
-  const rRegisters = registers.filter((r) => r.category !== 'B1-B19');
+  const mainRegisters = registers.filter((r) => r.category === 'B1-B19');
+  const extraRegisters = registers.filter((r) => r.category !== 'B1-B19');
+  const isAdmin = store.getCurrentUser()?.role === 'ADMIN';
 
-  const currentUser = store.getCurrentUser();
+  const currentGroup: GroupId | null =
+    activeView === 'register'
+      ? mainRegisters.some((r) => r.code === selectedRegisterCode)
+        ? 'main'
+        : 'extra'
+      : ADMIN_VIEWS.includes(activeView)
+        ? 'admin'
+        : null;
 
-  const handleItemClick = (action: () => void) => {
+  // Grup dari halaman yang sedang dibuka selalu terlihat.
+  useEffect(() => {
+    if (currentGroup) setOpenGroups((g) => ({ ...g, [currentGroup]: true }));
+  }, [currentGroup, selectedRegisterCode]);
+
+  useEffect(() => {
+    if (!fly) return;
+    const el = flyRef.current;
+    if (el) {
+      const top = Math.max(8, Math.min(fly.top, window.innerHeight - el.offsetHeight - 8));
+      if (top !== fly.top) setFly({ ...fly, top });
+    }
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Element;
+      if (!target.closest('.side-fly, [data-side-group]')) setFly(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setFly(null);
+      document.querySelector<HTMLElement>(`[data-side-group="${fly.id}"]`)?.focus();
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [fly]);
+
+  useEffect(() => {
+    if (!isRail) setFly(null);
+  }, [isRail]);
+
+  useEffect(() => {
+    if (!isMobile || !isOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onCloseMobile();
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [isMobile, isOpen, onCloseMobile]);
+
+  const pick = (action: () => void) => {
     action();
-    if (onCloseMobile) onCloseMobile();
+    setFly(null);
+    onCloseMobile();
   };
+
+  const topItem = (view: string, label: string, Icon: typeof Home) => (
+    <button
+      type="button"
+      className="side-item"
+      aria-current={activeView === view ? 'page' : undefined}
+      title={isRail ? label : undefined}
+      aria-label={isRail ? label : undefined}
+      onClick={() => pick(() => onSelectView(view))}
+    >
+      <Icon className="h-5 w-5" strokeWidth={1.7} />
+      {!isRail && <span className="side-label">{label}</span>}
+    </button>
+  );
+
+  const registerItems = (list: Register[]) =>
+    list.map((reg) => (
+      <button
+        key={reg.code}
+        type="button"
+        className="side-item"
+        aria-current={activeView === 'register' && selectedRegisterCode === reg.code ? 'page' : undefined}
+        title={reg.name}
+        onClick={() =>
+          pick(() => {
+            onSelectRegister(reg.code);
+            onSelectView('register');
+          })
+        }
+      >
+        <span className="side-code">{reg.code}</span>
+        <span className="side-label">{shortRegisterName(reg.name)}</span>
+      </button>
+    ));
+
+  const adminItems = () =>
+    (
+      [
+        ['column_config', t('nav.configure_columns'), true],
+        ['rekap_settings', t('nav.rekap_settings'), true],
+        ['audit', t('nav.audit_trails'), false],
+        ['users', t('nav.user_management'), false],
+        ['import_export', t('nav.import_export'), false],
+        ['database', t('nav.database'), true],
+      ] as Array<[string, string, boolean]>
+    )
+      .filter(([, , adminOnly]) => isAdmin || !adminOnly)
+      .map(([view, label]) => (
+        <button
+          key={view}
+          type="button"
+          className="side-item"
+          aria-current={activeView === view ? 'page' : undefined}
+          onClick={() => pick(() => onSelectView(view))}
+        >
+          <span className="side-label">{label}</span>
+        </button>
+      ));
+
+  const groups: Record<
+    GroupId,
+    { label: string; icon: typeof Home; count?: number; items: () => React.ReactNode }
+  > = {
+    main: {
+      label: t('nav.primary_registers'),
+      icon: BookOpen,
+      count: mainRegisters.length,
+      items: () => registerItems(mainRegisters),
+    },
+    extra: {
+      label: t('nav.extra_registers'),
+      icon: FolderPlus,
+      count: extraRegisters.length,
+      items: () => registerItems(extraRegisters),
+    },
+    admin: { label: t('nav.sys_admin'), icon: SlidersHorizontal, items: adminItems },
+  };
+
+  const renderGroup = (id: GroupId) => {
+    const { label, icon: Icon, count, items } = groups[id];
+    const expanded = isRail ? fly?.id === id : openGroups[id];
+    return (
+      <div key={id}>
+        <button
+          type="button"
+          data-side-group={id}
+          className={`side-item ${currentGroup === id ? 'has-current' : ''}`}
+          aria-expanded={expanded}
+          title={isRail ? label : undefined}
+          aria-label={isRail ? label : undefined}
+          onClick={(e) => {
+            if (!isRail) {
+              setOpenGroups((g) => ({ ...g, [id]: !g[id] }));
+              return;
+            }
+            const top = e.currentTarget.getBoundingClientRect().top;
+            setFly(fly?.id === id ? null : { id, top });
+          }}
+        >
+          <Icon className="h-5 w-5" strokeWidth={1.7} />
+          {!isRail && (
+            <>
+              <span className="side-label">{label}</span>
+              {count !== undefined && <span className="side-count">{count}</span>}
+              <ChevronRight className="side-chevron h-4 w-4" />
+            </>
+          )}
+        </button>
+        {!isRail && openGroups[id] && <div className="side-sub">{items()}</div>}
+      </div>
+    );
+  };
+
+  const toggleLabel = isMobile ? t('nav.close_menu') : isRail ? t('nav.expand') : t('nav.collapse');
 
   return (
     <>
-      {/* Mobile Drawer Backdrop */}
-      {isOpen && (
-        <div
-          onClick={onCloseMobile}
-          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-xs lg:hidden transition-opacity"
-        />
-      )}
-
-      {/* Sidebar Main Container */}
-      <aside
-        className={`fixed lg:static top-16 bottom-0 left-0 z-40 w-64 bg-[#141414] text-white border-r border-[#2d2d2d] flex flex-col h-[calc(100vh-4rem)] select-none shrink-0 transition-transform duration-300 ${
-          isOpen ? 'translate-x-0 shadow-2xl' : '-translate-x-full lg:translate-x-0'
-        }`}
-      >
-        <div className="flex-1 overflow-y-auto p-3 space-y-5 custom-scrollbar">
-          {/* Main Navigation Section */}
-          <div>
-            <p className="px-3 text-[10px] uppercase tracking-wider text-gray-500 font-bold italic mb-2">
-              System Engine
-            </p>
-            <nav className="space-y-0.5">
-              <button
-                onClick={() => handleItemClick(() => onSelectView('dashboard'))}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded text-xs font-bold transition-all ${
-                  activeView === 'dashboard'
-                    ? 'bg-blue-600/10 border-l-4 border-blue-500 text-blue-400'
-                    : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                }`}
-              >
-                <LayoutDashboard className="h-4 w-4" />
-                <span>{t('nav.dashboard')}</span>
-              </button>
-
-              <button
-                onClick={() => handleItemClick(() => onSelectView('rekap'))}
-                className={`w-full flex items-center justify-between px-3 py-2 rounded text-xs font-bold transition-all ${
-                  activeView === 'rekap'
-                    ? 'bg-blue-600/10 border-l-4 border-blue-500 text-blue-400'
-                    : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <TableProperties className="h-4 w-4 text-blue-400" />
-                  <span>{t('nav.rekap')}</span>
-                </div>
-                <span className="bg-blue-500/20 text-blue-400 text-[9px] font-bold px-1 rounded uppercase font-mono">
-                  INTI
-                </span>
-              </button>
-
-              <button
-                onClick={() => handleItemClick(() => onSelectView('search'))}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded text-xs font-bold transition-all ${
-                  activeView === 'search'
-                    ? 'bg-blue-600/10 border-l-4 border-blue-500 text-blue-400'
-                    : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                }`}
-              >
-                <Search className="h-4 w-4" />
-                <span>{t('nav.search')}</span>
-              </button>
-            </nav>
-          </div>
-
-          {/* Group 1: Primary Registers (B1 - B19) */}
-          <div>
-            <button
-              onClick={() => setBGroupOpen(!bGroupOpen)}
-              className="w-full px-3 flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-500 font-bold italic mb-2 hover:text-gray-300 transition"
-            >
-              <div className="flex items-center gap-1.5">
-                <BookOpen className="h-3.5 w-3.5 text-blue-400" />
-                <span>{t('nav.primary_registers')} ({bRegisters.length})</span>
-              </div>
-              {bGroupOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            {bGroupOpen && (
-              <div className="space-y-0.5 pl-1 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
-                {bRegisters.map((reg) => {
-                  const isSelected =
-                    activeView === 'register' && selectedRegisterCode === reg.code;
-                  return (
-                    <button
-                      key={reg.id}
-                      onClick={() =>
-                        handleItemClick(() => {
-                          onSelectRegister(reg.code);
-                          onSelectView('register');
-                        })
-                      }
-                      className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs font-medium text-left transition-all ${
-                        isSelected
-                          ? 'bg-blue-600/10 border-l-4 border-blue-500 text-blue-400 font-bold pl-2'
-                          : 'hover:bg-white/5 text-gray-400 hover:text-gray-200'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 truncate">
-                        <span className="font-mono font-bold text-blue-400 text-[11px] shrink-0">
-                          {reg.code}
-                        </span>
-                        <span className="truncate text-[11px]">{reg.name}</span>
-                      </div>
-                      {isSelected && (
-                        <span className="text-[9px] bg-blue-500/20 px-1 rounded text-blue-300 font-mono shrink-0">
-                          Active
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Group 2: Register Tambahan (R20 - R37) */}
-          <div>
-            <button
-              onClick={() => setRGroupOpen(!rGroupOpen)}
-              className="w-full px-3 flex items-center justify-between text-[10px] uppercase tracking-wider text-gray-500 font-bold italic mb-2 hover:text-gray-300 transition"
-            >
-              <div className="flex items-center gap-1.5">
-                <FolderPlus className="h-3.5 w-3.5 text-emerald-400" />
-                <span>{t('nav.extra_registers')} ({rRegisters.length})</span>
-              </div>
-              {rGroupOpen ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-            </button>
-
-            {rGroupOpen && (
-              <div className="space-y-0.5 pl-1 max-h-72 overflow-y-auto pr-1 custom-scrollbar">
-                {rRegisters.map((reg) => {
-                  const isSelected =
-                    activeView === 'register' && selectedRegisterCode === reg.code;
-                  return (
-                    <button
-                      key={reg.id}
-                      onClick={() =>
-                        handleItemClick(() => {
-                          onSelectRegister(reg.code);
-                          onSelectView('register');
-                        })
-                      }
-                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded text-xs font-medium text-left transition-all ${
-                      isSelected
-                        ? 'bg-emerald-600/10 border-l-4 border-emerald-500 text-emerald-400 font-bold pl-2'
-                        : 'hover:bg-white/5 text-gray-400 hover:text-gray-200'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 truncate">
-                      <span className="font-mono font-bold text-emerald-400 text-[11px] shrink-0">
-                        {reg.code}
-                      </span>
-                      <span className="truncate text-[11px]">{reg.name}</span>
-                    </div>
-                    {isSelected && (
-                      <span className="text-[9px] bg-emerald-500/20 px-1 rounded text-emerald-300 font-mono shrink-0">
-                        Active
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+      {isMobile && isOpen && <div className="side-veil" onClick={onCloseMobile} />}
+      <nav aria-label="Menu utama" className={`side ${isOpen ? 'is-open' : ''}`}>
+        <div className="side-brand">
+          {!isRail && (
+            <>
+              <Logo alt="" />
+              <b>{t('app.title')}</b>
+            </>
           )}
+          <button
+            type="button"
+            className="side-toggle"
+            title={toggleLabel}
+            aria-label={toggleLabel}
+            onClick={isMobile ? onCloseMobile : onToggleRail}
+          >
+            {isMobile ? <X className="h-5 w-5" /> : <PanelLeft className="h-5 w-5" strokeWidth={1.7} />}
+          </button>
         </div>
-
-        {/* System Administration & Settings */}
-        <div className="pt-2 border-t border-[#2d2d2d]">
-          <p className="px-3 text-[10px] uppercase tracking-wider text-gray-500 font-bold italic mb-2">
-            {t('nav.sys_admin')}
-          </p>
-          <nav className="space-y-0.5">
-            {currentUser?.role === 'ADMIN' && (
-              <>
-                <button
-                  onClick={() => handleItemClick(() => onSelectView('column_config'))}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                    activeView === 'column_config'
-                      ? 'bg-blue-600/10 border-l-4 border-blue-500 text-blue-400 font-bold'
-                      : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                  }`}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5 text-blue-400" />
-                  <span>Konfigurasi Kolom Register (B1–R37)</span>
-                </button>
-
-                <button
-                  onClick={() => handleItemClick(() => onSelectView('rekap_settings'))}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                    activeView === 'rekap_settings'
-                      ? 'bg-amber-600/10 border-l-4 border-amber-500 text-amber-400 font-bold'
-                      : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                  }`}
-                >
-                  <TableProperties className="h-3.5 w-3.5 text-amber-400" />
-                  <span>Konfigurasi Rekap Dinamis (B1–B19)</span>
-                </button>
-              </>
-            )}
-
-            <button
-              onClick={() => handleItemClick(() => onSelectView('audit'))}
-              className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                activeView === 'audit'
-                  ? 'bg-white/10 text-white font-bold'
-                  : 'hover:bg-white/5 text-gray-400 hover:text-white'
-              }`}
-            >
-              <History className="h-3.5 w-3.5" />
-              <span>{t('nav.audit_trails')}</span>
-            </button>
-
-            <button
-              onClick={() => handleItemClick(() => onSelectView('users'))}
-              className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                activeView === 'users'
-                  ? 'bg-white/10 text-white font-bold'
-                  : 'hover:bg-white/5 text-gray-400 hover:text-white'
-              }`}
-            >
-              <Users className="h-3.5 w-3.5" />
-              <span>{t('nav.user_management')}</span>
-            </button>
-
-            <button
-              onClick={() => handleItemClick(() => onSelectView('import_export'))}
-              className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                activeView === 'import_export'
-                  ? 'bg-white/10 text-white font-bold'
-                  : 'hover:bg-white/5 text-gray-400 hover:text-white'
-              }`}
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" />
-              <span>{t('nav.import_export')}</span>
-            </button>
-
-            {currentUser?.role === 'ADMIN' && (
-              <button
-                onClick={() => handleItemClick(() => onSelectView('database'))}
-                className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded text-xs font-medium transition-all ${
-                  activeView === 'database'
-                    ? 'bg-white/10 text-white font-bold'
-                    : 'hover:bg-white/5 text-gray-400 hover:text-white'
-                }`}
-              >
-                <DatabaseIcon className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Database & SQL</span>
-              </button>
-            )}
-          </nav>
+        <div className="side-scroll">
+          {topItem('dashboard', t('nav.dashboard'), Home)}
+          {topItem('rekap', t('nav.rekap'), Table2)}
+          {topItem('search', t('nav.search'), Search)}
+          <div className="side-sep" />
+          {renderGroup('main')}
+          {renderGroup('extra')}
+          <div className="side-sep" />
+          {renderGroup('admin')}
         </div>
-      </div>
-
-      {/* Footer System Status Info */}
-      <div className="p-4 bg-[#0d0d0d] text-[10px] font-mono text-gray-400 border-t border-[#2d2d2d] space-y-1">
-        <div className="flex items-center justify-between">
-          <span>STATUS SISTEM:</span>
-          <span className={store.getSyncState().online ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
-            {store.getSyncState().online ? 'AKTIF' : 'MENUNGGU KONEKSI'}
-          </span>
+      </nav>
+      {isRail && fly && (
+        <div ref={flyRef} className="side-fly" style={{ top: fly.top }}>
+          <p>{groups[fly.id].label}</p>
+          {groups[fly.id].items()}
         </div>
-        <div className="flex items-center justify-between text-gray-500">
-          <span>VERSI APLIKASI:</span>
-          <span className="text-gray-300">2.5.1</span>
-        </div>
-      </div>
-    </aside>
-  </>
-);
+      )}
+    </>
+  );
 };

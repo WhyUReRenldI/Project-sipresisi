@@ -61,7 +61,7 @@ await act(async () => {
 await act(async () => { await new Promise((r) => setTimeout(r, 200)); });
 
 const newBtn = (Array.from(container.querySelectorAll('button')) as HTMLButtonElement[])
-  .find((b) => (b.textContent || '').toUpperCase().includes('NEW DATA ENTRY'))!;
+  .find((b) => (b.textContent || '').toUpperCase().includes('TAMBAH DATA'))!;
 await act(async () => { newBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
 
