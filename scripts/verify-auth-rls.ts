@@ -2,15 +2,18 @@
  * Cek izin database sebagai anon, operator, admin, dan akun tanpa profil.
  * Memakai Supabase lokal; lihat scripts/auth-test-stack.ts.
  *
- * Jalankan: npx tsx scripts/verify-auth-rls.ts prepared|locked
+ * Jalankan: npx tsx scripts/verify-auth-rls.ts prepared|locked|fresh
  */
+import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { loginToAuthEmail } from '../src/lib/loginEmail';
 import {
-  ACTORS, clientFor, ensureStack, makeChecker, reloadRest, resetDb, runSqlFile, seedActors, sql, sqlAsync,
+  ACTORS, clientFor, ensureStack, makeChecker, reloadRest, resetDb, runSqlFile, seedActors, sql, sqlAsync, stack, wipe,
 } from './auth-test-stack';
 
 const stage = process.argv[2];
-if (stage !== 'prepared' && stage !== 'locked') {
-  console.error('Pemakaian: verify-auth-rls.ts prepared|locked');
+if (!['prepared', 'locked', 'fresh'].includes(stage)) {
+  console.error('Pemakaian: verify-auth-rls.ts prepared|locked|fresh');
   process.exit(1);
 }
 const { check, finish } = makeChecker();
@@ -106,7 +109,7 @@ type Op = 'select' | 'insert' | 'update' | 'delete';
 const MATRIX: Record<string, { operator: Op[]; admin: Op[]; row: (id: string) => any; change: any }> = {
   records: {
     operator: ['select', 'insert', 'update'], admin: ['select', 'insert', 'update', 'delete'],
-    row: record, change: { values: { no_lp: 'diubah' } },
+    row: record, change: { values: { keterangan: 'diubah' } },
   },
   registers: {
     operator: ['select'], admin: ['select', 'insert', 'update', 'delete'],
@@ -212,7 +215,7 @@ async function checkLocked(round: string) {
     ['app_import_edited_counts', {}, (d) => Object.keys(d).length > 0],
   ];
   sql(`insert into public.records (id, register_id, values, import_batch_id, created_at)
-       values ('r_edit_${round}', 'B1', '{"no_lp":"LP/edit"}', 'b_edit', now() - interval '1 hour')`);
+       values ('r_edit_${round}', 'B1', '{"no_lp":"LP/edit/${round}"}', 'b_edit', now() - interval '1 hour')`);
   for (const [fn, args, hasData] of reads) {
     const op = await allowed(n(`operator: ${fn} jalan`), operator.rpc(fn, args));
     check(n(`operator: ${fn} berisi data`), !!op && hasData(op), JSON.stringify(op)?.slice(0, 100));
@@ -334,8 +337,66 @@ async function runLocked() {
   check('dikunci lagi: anon tidak bisa membaca data', !(await works(anon, 'records', 'select', '')));
 }
 
+// ---------------------------------------------------------------------------
+// Instalasi baru: install.sql dan migrasi langsung menghasilkan keadaan terkunci
+// ---------------------------------------------------------------------------
+async function runFresh() {
+  const migrations = readdirSync('supabase/migrations').sort();
+  const generated = ['supabase/sql/01_schema.sql', 'supabase/sql/02_seed_catalog.sql', 'supabase/sql/install.sql', 'src/lib/sqlText.ts',
+    ...migrations.map((f) => `supabase/migrations/${f}`)];
+  const bad = generated.filter((f) => /app_anon_all|crypt\('admin'/.test(readFileSync(f, 'utf8')));
+  check('tidak ada akses publik lama atau password bawaan di file SQL', bad.length === 0, bad.join(', '));
+
+  // Database lama yang belum siap: berhenti, dan versi lama tetap bisa masuk.
+  await resetDb('old');
+  try {
+    runSqlFile('install.sql');
+    check('install.sql di database lama yang belum dipindah: berhenti', false, 'TIDAK ditolak');
+  } catch (e) {
+    check('install.sql di database lama yang belum dipindah: berhenti', /Belum ada ADMIN/.test(String((e as Error).message)));
+  }
+  await reloadRest();
+  const anon = await clientFor('anon');
+  const old = await anon.rpc('app_login', { p_login: 'admin1', p_password: 'admin' });
+  check('versi lama tetap bisa masuk dan membaca', old.data?.role === 'ADMIN' && !(await anon.from('records').select('id')).error, old.error?.message);
+
+  wipe();
+  for (const file of migrations) runSqlFile(`../migrations/${file}`);
+  await checkAnonClosed((s) => `migrasi berurutan: ${s}`);
+
+  wipe();
+  runSqlFile('install.sql');
+  await reloadRest();
+  await checkAnonClosed((s) => `instalasi baru: ${s}`);
+  check('admin awal tanpa password', sql(`select count(*) from public.users where password_hash is not null`) === '0');
+
+  const boot = spawnSync('npx', ['tsx', 'scripts/migrate-auth-users.ts', '--bootstrap-admin', '--apply'], {
+    encoding: 'utf8',
+    env: { ...process.env, SUPABASE_URL: stack.url, SUPABASE_SERVICE_ROLE_KEY: stack.serviceKey, SEED_ADMIN_PASSWORD: 'admin-pertama' },
+  });
+  check('membuat login admin pertama', boot.status === 0, boot.stderr?.slice(0, 200));
+  const first = await clientFor('anon');
+  await first.auth.signInWithPassword({ email: loginToAuthEmail('admin1'), password: 'admin-pertama' });
+  check('admin pertama bisa masuk', (await first.rpc('app_current_user')).data?.role === 'ADMIN');
+  check('status database: login aktif', (await first.rpc('app_db_status')).data?.auth_rpc === true);
+
+  await seedActors();
+  await checkLocked('baru');
+  runSqlFile('install.sql');
+  await reloadRest();
+  await checkLocked('ulang');
+  for (const file of ['01_schema.sql', '../migrations/20270101000000_egress_rpc.sql']) {
+    runSqlFile(file);
+    await checkAnonClosed((s) => `setelah menjalankan ulang ${file}: ${s}`);
+  }
+  await reloadRest();
+  await checkLocked('akhir');
+}
+
 await ensureStack();
-if (stage === 'locked') {
+if (stage === 'fresh') {
+  await runFresh();
+} else if (stage === 'locked') {
   await runLocked();
 } else {
   await resetDb('prepared');
