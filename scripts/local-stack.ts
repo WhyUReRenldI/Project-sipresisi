@@ -1,8 +1,8 @@
 /**
- * Supabase lokal (Docker) untuk skrip verify-auth-*. Tidak pernah menyentuh
+ * Supabase lokal (Docker) untuk skrip verify-*. Tidak pernah menyentuh
  * proyek asli: alamatnya dibaca dari CLI dan ditolak bila bukan localhost.
  *
- * Matikan dengan: npm run auth:stop
+ * Matikan dengan: npm run local:stop
  */
 import { execFile, execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -11,16 +11,10 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import ws from 'ws';
-import { loginToAuthEmail } from '../src/lib/loginEmail';
-
-export type Stage = 'old' | 'prepared' | 'locked';
-export type Actor = 'anon' | 'operator' | 'admin' | 'orphan';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '..');
-const workdir = resolve(here, 'auth-stack');
-/** Commit terakhir sebelum login baru: skema "lama" untuk uji peralihan. */
-const OLD_SCHEMA_COMMIT = 'e592a0c';
+const workdir = resolve(here, 'local-stack');
 
 export const stack = { url: '', dbUrl: '', anonKey: '', serviceKey: '' };
 
@@ -97,13 +91,6 @@ export const runSqlText = (text: string): void => {
 export const runSqlFile = (name: string): void =>
   runSqlText(readFileSync(resolve(root, 'supabase/sql', name), 'utf8'));
 
-const oldFile = (name: string): string =>
-  execFileSync('git', ['show', `${OLD_SCHEMA_COMMIT}:supabase/sql/${name}`], {
-    cwd: root,
-    encoding: 'utf8',
-    maxBuffer: 1 << 26,
-  });
-
 /** Tunggu sampai PostgREST memuat ulang skema (ditandai fungsi sekali pakai). */
 export async function reloadRest(): Promise<void> {
   const marker = `zz_marker_${Date.now().toString(36)}`;
@@ -148,17 +135,11 @@ export function wipe(): void {
   `);
 }
 
-/** Bangun ulang database sampai tahap peralihan tertentu. */
-export async function resetDb(stage: Stage): Promise<void> {
+/** Bangun ulang database dari skema dan katalog di repo ini. */
+export async function resetDb(): Promise<void> {
   wipe();
-  runSqlText(oldFile('01_schema.sql'));
-  runSqlText(oldFile('02_seed_catalog.sql'));
-  const steps = { old: [], prepared: ['03_auth_prepare.sql'], locked: ['03_auth_prepare.sql', '04_auth_lockdown.sql'] };
-  for (const file of steps[stage]) {
-    // Penguncian menolak jalan sebelum ada admin yang sudah dipindah.
-    if (file.startsWith('04')) await seedActors();
-    runSqlFile(file);
-  }
+  runSqlFile('01_schema.sql');
+  runSqlFile('02_seed_catalog.sql');
   await reloadRest();
 }
 
@@ -170,45 +151,19 @@ export const serviceClient = (): SupabaseClient => createClient(stack.url, stack
 export const ACTORS = {
   operator: { id: 't_operator', name: 'Operator Uji', login: 'Operator Uji', role: 'USER', password: 'op1' },
   admin: { id: 't_admin', name: 'Admin Uji', login: 'admin.uji', role: 'ADMIN', password: 'adminuji' },
-  orphan: { id: '', name: '', login: 'orphan', role: '', password: 'orphan-uji' },
 } as const;
-
-export const authIds: Partial<Record<Actor, string>> = {};
 
 const quote = (v: string) => `'${v.replace(/'/g, "''")}'`;
 
-export async function seedActors(): Promise<void> {
-  const auth = serviceClient().auth.admin;
-  for (const [actor, a] of Object.entries(ACTORS) as Array<[keyof typeof ACTORS, (typeof ACTORS)[keyof typeof ACTORS]]>) {
-    const hash = sql(`select extensions.crypt(${quote(a.password)}, extensions.gen_salt('bf'))`);
-    const { data, error } = await auth.createUser({
-      email: loginToAuthEmail(a.login),
-      password_hash: hash,
-      email_confirm: true,
-    });
-    if (error) throw error;
-    authIds[actor] = data.user.id;
-    if (a.id) {
-      sql(`insert into public.users (id, name, email, role, password_hash, auth_id)
-           values (${[a.id, a.name, a.login, a.role, hash, data.user.id].map(quote).join(',')})`);
-    }
+export function seedActors(): void {
+  for (const a of Object.values(ACTORS)) {
+    sql(`insert into public.users (id, name, email, role, password_hash)
+         values (${[a.id, a.name, a.login, a.role].map(quote).join(',')},
+                 extensions.crypt(${quote(a.password)}, extensions.gen_salt('bf')))`);
   }
 }
 
-/** Klien baru yang sudah masuk sebagai pelaku tertentu. */
-export async function clientFor(actor: Actor): Promise<SupabaseClient> {
-  const client = anonClient();
-  if (actor === 'anon') return client;
-  const a = ACTORS[actor];
-  const { error } = await client.auth.signInWithPassword({
-    email: loginToAuthEmail(a.login),
-    password: a.password,
-  });
-  if (error) throw error;
-  return client;
-}
-
-/** Pencatat hasil yang dipakai semua skrip verify-auth-*. */
+/** Pencatat hasil yang dipakai semua skrip verify-*. */
 export function makeChecker() {
   let failures = 0;
   return {

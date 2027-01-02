@@ -41,13 +41,12 @@ export async function signInStore(store: any): Promise<void> {
   }
 }
 
-/** Header REST dengan identitas pengguna yang sedang masuk. */
-export async function signedInHeaders(): Promise<Record<string, string>> {
-  const { getSupabaseClient, getSupabaseAnonKey } = await import('../src/lib/supabase');
-  const { data } = await getSupabaseClient()!.auth.getSession();
+/** Header REST dengan kunci anon. */
+export async function restHeaders(): Promise<Record<string, string>> {
+  const { getSupabaseAnonKey } = await import('../src/lib/supabase');
   return {
     apikey: getSupabaseAnonKey(),
-    Authorization: `Bearer ${data.session!.access_token}`,
+    Authorization: `Bearer ${getSupabaseAnonKey()}`,
     'Content-Type': 'application/json',
   };
 }

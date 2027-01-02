@@ -50,6 +50,8 @@ merge.
 
 ### Kept apart on purpose
 
-`claude/auth-lockdown` closes public access to the data and would lock out the
-old app. Do not merge it into staging, release or `main` until the user confirms
-the new sign-in has been live for at least one working day.
+The app signs in with `app_login` (password hash in `public.users`). Moving to
+Supabase Auth was tried and taken back out at the user's request. That work is
+kept on `claude/frosty-sanderson-3f18bf` and `claude/auth-lockdown`. Do not
+merge either branch into staging, release or `main` unless the user asks for
+Supabase Auth again.

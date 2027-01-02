@@ -1,4 +1,4 @@
-# Supabase LOKAL khusus tes login (lihat scripts/auth-test-stack.ts).
+# Supabase LOKAL khusus tes (lihat scripts/local-stack.ts).
 # Sengaja tidak di supabase/config.toml supaya tidak pernah ikut terpakai
 # oleh `supabase link` / `db push` / integrasi GitHub proyek asli.
 project_id = "sisbinops-auth-test"

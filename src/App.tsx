@@ -87,7 +87,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    void store.logout();
+    store.logout();
     setActiveView('dashboard');
   };
 

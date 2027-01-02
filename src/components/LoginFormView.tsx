@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import { store } from '../services/store';
-import { isLoginServiceReachable, isSupabaseConfigured } from '../lib/supabase';
+import { isSupabaseConfigured } from '../lib/supabase';
 import { Logo } from './Logo';
 import { Notice } from './ui';
 
@@ -13,32 +13,23 @@ export const LoginFormView: React.FC<LoginFormViewProps> = ({ onLoginSuccess }) 
   const [loginName, setLoginName] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [errorMsg, setErrorMsg] = useState(() => store.getSessionNotice() ?? '');
+  const [errorMsg, setErrorMsg] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
   const configured = isSupabaseConfigured();
-  const [systemStatus, setSystemStatus] = useState<'checking' | 'ready' | 'offline'>(
-    configured ? 'checking' : 'offline'
-  );
+  // 'checking' sampai pemeriksaan pertama selesai, supaya tidak menampilkan
+  // gangguan hanya karena data belum selesai dimuat.
+  const readStatus = (): 'checking' | 'ready' | 'offline' => {
+    if (!configured) return 'offline';
+    if (store.isInitialized()) return 'ready';
+    return store.getSyncState().lastError ? 'offline' : 'checking';
+  };
+  const [systemStatus, setSystemStatus] = useState(readStatus);
 
-  // Data belum boleh dimuat sebelum masuk, jadi yang diperiksa layanan login.
   useEffect(() => {
-    if (!configured) return;
-    let active = true;
-    const check = async () => {
-      const ok = await isLoginServiceReachable();
-      if (active) setSystemStatus(ok ? 'ready' : 'offline');
-      return ok;
-    };
-    void check();
-    const timer = setInterval(() => {
-      void check().then((ok) => ok && clearInterval(timer));
-    }, 15_000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [configured]);
+    const timer = setInterval(() => setSystemStatus(readStatus()), 1500);
+    return () => clearInterval(timer);
+  }, []);
 
   const handleManualLogin = async (e: React.FormEvent) => {
     e.preventDefault();

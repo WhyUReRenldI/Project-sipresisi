@@ -13,12 +13,8 @@
     "verify:sync": "tsx scripts/verify-sync.ts",
     "verify:cross": "tsx scripts/verify-cross-client.ts",
     "verify:egress": "tsx scripts/verify-egress.ts",
-    "verify:auth-login": "tsx scripts/verify-auth-login.ts",
-    "verify:auth-rls": "tsx scripts/verify-auth-rls.ts",
-    "verify:auth-store": "tsx scripts/verify-auth-store.ts",
-    "verify:auth-server": "tsx scripts/verify-auth-server.ts",
-    "auth:migrate": "tsx scripts/migrate-auth-users.ts",
-    "auth:stop": "supabase stop --workdir scripts/auth-stack"
+    "verify:login": "tsx scripts/verify-accounts.ts",
+    "local:stop": "supabase stop --workdir scripts/local-stack"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

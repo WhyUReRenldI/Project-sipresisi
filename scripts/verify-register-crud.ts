@@ -7,7 +7,7 @@
  * Jalankan (akun ADMIN):
  *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-register-crud.ts   (hanya localhost)
  */
-import { signedInHeaders, verifyEnv } from './verify-login';
+import { restHeaders, verifyEnv } from './verify-login';
 
 const { url: SUPABASE_URL, key: SUPABASE_KEY, login, password } = verifyEnv({ writes: true });
 const TEST_ID = 'ZZVERIFY';
@@ -35,12 +35,12 @@ const TEST_ID = 'ZZVERIFY';
 globalThis.WebSocket = (await import('ws')).WebSocket as any;
 
 const db = await import('../src/lib/supabase');
-const signedIn = await db.signIn(login, password);
+const signedIn = await db.loginWithPassword(login, password);
 if (!signedIn.ok) {
   console.error(`BERHENTI: login gagal: ${signedIn.error}`);
   process.exit(1);
 }
-const headers = await signedInHeaders();
+const headers = await restHeaders();
 
 let failures = 0;
 function check(name: string, ok: boolean, extra = '') {

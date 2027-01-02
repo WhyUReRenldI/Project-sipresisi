@@ -19,11 +19,6 @@ environment, and `src/lib/supabase.ts` reads `window.__APP_ENV__` first.
 `VITE_SUPABASE_ANON_KEY` is a public key by design (it ships to the browser);
 row-level security and column grants are what protect the data.
 
-`SUPABASE_SERVICE_ROLE_KEY` is different: it bypasses every database rule. Only
-`server.ts` uses it, to let admins manage accounts. Never give it a `VITE_`
-prefix, never add it to `docker-entrypoint.sh`, and never commit it. Without it
-the app runs, but User Management answers "belum dikonfigurasi".
-
 ## Auto-deploy
 
 A GitHub push webhook posts to
@@ -38,134 +33,33 @@ audit_logs, rekap_configs). The register/field catalog is delivered by
 
 The client never stores business data in the browser. On first run, if the
 database has no register catalog yet and legacy `app_data_*` keys still exist
-in `localStorage`, the app uploads that one-time browser copy (registers,
-fields, records, rekap) to Supabase once an admin signs in, and only then
-removes the old keys. Accounts are not uploaded; their names are listed in the
-audit log so an admin can recreate them. If
+in `localStorage`, the app uploads that one-time browser copy (users, registers,
+fields, records, rekap) to Supabase and only then removes the old keys. If
 Supabase is not configured, or the SQL install has not been run, the legacy
 browser data is left untouched so the migration can be retried.
 
 1. Open Supabase Dashboard → SQL Editor → New query.
 2. Paste and run `supabase/sql/install.sql` (idempotent: schema, RLS, column
-   grants, sign-in functions, rekap table, delete guard
+   grants, `app_login` / `app_set_password` RPCs, rekap table, delete guard
    trigger, realtime publication, then the catalog + initial admin).
    The same file is available inside the app at **Database & SQL** with a
    copy button, and as separate `01_schema.sql` / `02_seed_catalog.sql`.
-3. Create the first login. In Supabase → Authentication, turn off "Allow new
-   users to sign up" and "Allow anonymous sign-ins" first, then:
+3. Change the seeded admin password immediately:
+   `select public.app_set_password('u_admin1', 'PasswordBaruYangKuat');`
 
-```bash
-bun install --frozen-lockfile
-read -rs "SUPABASE_SERVICE_ROLE_KEY?Service key: " && export SUPABASE_SERVICE_ROLE_KEY
-read -rs "SEED_ADMIN_PASSWORD?Password admin1 (min 8): " && export SEED_ADMIN_PASSWORD
-SUPABASE_URL=https://<project-ref>.supabase.co npx tsx scripts/migrate-auth-users.ts --bootstrap-admin --apply
-```
+Ordering is safe in both directions: before the SQL runs the app logs in
+through the legacy `password` column; after it runs, `app_login` verifies a
+bcrypt hash and the plaintext column no longer exists.
 
-### Existing database: switching to real sign-in
+If a database has already run `03_auth_prepare.sql` from the Supabase Auth
+version, run `supabase/sql/undo_auth_prepare.sql` once. Sign-in works without
+it, but User Management cannot save.
 
-Merging to `main` deploys, so **run steps 1 to 3 before merging** the sign-in
-pull request. Records stay publicly readable and writable until the later
-lockdown release; these steps only close password and account changes.
-
-**1. Prepare**
-
-- Back up the database (Supabase → Database → Backups, or `pg_dump`).
-- Supabase → Authentication → Sign In / Providers: keep the Email provider on;
-  turn **off** "Allow new users to sign up" and "Allow anonymous sign-ins". Set
-  the minimum password length to 8: signed-in users can change their own
-  password through Supabase directly.
-- Never let `login.sipresisi.com` receive mail, including through a wildcard or
-  catch-all. Accounts use internal addresses there, and whoever reads that mail
-  could reset passwords.
-- Authentication → Rate Limits: raise sign-ins. The limit counts per IP
-  address, and a whole office usually shares one. Everyone signs in again on
-  release day.
-- Shipyard: add `SUPABASE_SERVICE_ROLE_KEY` (Supabase → Project Settings → API
-  Keys) to the service environment and restart.
-
-*Way back:* undo the settings.
-
-**2. Run `supabase/sql/03_auth_prepare.sql`** in the SQL Editor.
-
-Login and records keep working in the current app. User Management stops saving
-until step 4, so the copied passwords cannot change in between. From here on do
-not re-run an older copy of `install.sql` or `01_schema.sql`.
-
-*Way back:*
-
-```sql
-grant insert (id, name, email, role, nrp, department, avatar),
-      update (name, email, role, nrp, department, avatar), delete
-  on public.users to anon, authenticated;
-grant execute on function public.app_set_password(text, text) to anon, authenticated;
-```
-
-**3. Copy the accounts.** Passwords stay the same. From a checkout of this branch:
-
-```bash
-bun install --frozen-lockfile
-export SUPABASE_URL=https://<project-ref>.supabase.co
-read -rs "SUPABASE_SERVICE_ROLE_KEY?Service key: " && export SUPABASE_SERVICE_ROLE_KEY
-```
-
-Check first; this changes nothing:
-
-```bash
-npx tsx scripts/migrate-auth-users.ts
-```
-
-Review the list before copying. Every admin must be someone you know: until
-step 2 anyone could have made themselves an admin. Fix duplicate usernames it
-reports. Accounts listed without a password cannot sign in afterwards; for an
-admin, set a password in User Management after step 4 or remove the account, so
-that it does not count as your last remaining admin.
-
-Then copy one test account:
-
-```bash
-npx tsx scripts/migrate-auth-users.ts --apply --only "<test-username>"
-```
-
-Confirm that the test account can sign in with its existing password. This
-must print `200`:
-
-```bash
-read -rs "PW?Password akun uji: "
-PW="$PW" node -e 'console.log(JSON.stringify({email: process.argv[1] + "@login.sipresisi.com", password: process.env.PW}))' "<test-username>" | curl -s -o /dev/null -w '%{http_code}\n' "$SUPABASE_URL/auth/v1/token?grant_type=password" -H "apikey: <anon-key>" -H 'content-type: application/json' -d @-
-```
-
-(Use a test username made of letters and digits only; other characters are
-encoded in the internal address.) Then copy everyone else:
-
-```bash
-npx tsx scripts/migrate-auth-users.ts --apply
-```
-
-*Way back:*
-
-```sql
-delete from auth.users where email like '%@login.sipresisi.com';
-```
-
-**4. Merge the pull request.** Everyone signs in once more with the same
-username and password. Test one admin and one operator: sign in, edit a record,
-see the change appear on the other device, change a password.
-
-*Way back:* redeploy the previous commit. Passwords changed since the merge
-return to their old values, because the old login uses the old hash. Accounts
-created since the merge cannot sign in to the old app.
-
-**5. Wait at least one working day.** Accounts that have not signed in yet:
-
-```sql
-select u.name, u.email, u.role, u.auth_id is not null as copied
-  from public.users u left join auth.users a on a.id = u.auth_id
- where a.last_sign_in_at is null
- order by u.name;
-```
-
-Replace weak or default passwords in User Management, `admin1` first. Only then
-continue with the lockdown release.
+Sign-in checks the password in the database, but the database does not know who
+is calling afterwards: anyone with the site's public key can read and change
+records and accounts. Keep the database reachable only from trusted networks if
+you can. The Supabase Auth version that closes this is kept on
+`claude/frosty-sanderson-3f18bf` and `claude/auth-lockdown`.
 
 ### Existing database: egress update
 
@@ -207,18 +101,11 @@ The checks below start a local Supabase (Docker and the Supabase CLI) and never
 touch the real project. Run them one at a time, since they share one database:
 
 ```bash
-npm run verify:auth-login
-npm run verify:auth-rls prepared
-npm run verify:auth-server
-npm run verify:auth-store prepared
+npm run verify:login
 npx tsx scripts/verify-egress-sql.ts
-npm run auth:stop
+npm run local:stop
 ```
 
-In order: usernames and old password hashes; who may read and write what; account
-migration and admin endpoints; sign-in, sessions and realtime; Rekap/search SQL
-against the browser logic; stop the local Supabase.
-
 `verify:sync`, `verify:cross` and `verify-register-crud.ts` write test rows, so
-they accept only a localhost URL. They and the other `verify-*` scripts that
-read the database sign in with `VERIFY_LOGIN` and `VERIFY_PASSWORD`.
+they accept only a localhost URL. They read `VITE_SUPABASE_URL`,
+`VITE_SUPABASE_ANON_KEY`, `VERIFY_LOGIN` and `VERIFY_PASSWORD`.

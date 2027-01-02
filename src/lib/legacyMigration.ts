@@ -11,7 +11,9 @@ import {
   upsertFieldsToSupabase,
   upsertRecordsToSupabase,
   upsertRekapConfigsToSupabase,
-  insertAuditLogToSupabase,
+  upsertUserToSupabase,
+  upsertAuditLogToSupabase,
+  setPasswordInSupabase,
 } from './supabase';
 
 // ---------------------------------------------------------------------------
@@ -86,10 +88,9 @@ export function readLegacySnapshot(): LegacySnapshot | null {
 /**
  * Upload a legacy snapshot to Supabase.
  *
- * Returns true only when every core table (registers, fields, records, rekap)
- * was written successfully. Audit logs are best-effort. Accounts are never
- * uploaded: an admin recreates them in User Management, which sets a new
- * password through the server.
+ * Returns true only when every core table (registers, fields, records, rekap,
+ * users) was written successfully. Audit logs and re-imported passwords are
+ * best-effort, because older projects may not have the auth RPC installed yet.
  */
 export async function importLegacySnapshotToSupabase(
   snapshot: LegacySnapshot
@@ -110,14 +111,23 @@ export async function importLegacySnapshotToSupabase(
     ok = (await upsertRecordsToSupabase(snapshot.records)) && ok;
   }
 
+  for (const user of snapshot.users) {
+    const userOk = await upsertUserToSupabase(user);
+    ok = ok && userOk;
+  }
+
+  // Best effort: restore legacy passwords through the server-side hash RPC.
+  // If the RPC is not installed yet the account still exists and an admin can
+  // reset the password from User Management.
+  for (const user of snapshot.users) {
+    if (user.password) {
+      await setPasswordInSupabase(user.id, user.password);
+    }
+  }
+
   // Best effort: audit history is useful but not required for the app to run.
-  // The database stamps the importing admin as the author, so the original
-  // actor is kept in the text.
   for (const log of snapshot.auditLogs.slice(0, 200)) {
-    await insertAuditLogToSupabase({
-      ...log,
-      details: `[Arsip browser, pelaku: ${log.userName} (${log.userRole})] ${log.details}`,
-    });
+    await upsertAuditLogToSupabase(log);
   }
 
   return ok;

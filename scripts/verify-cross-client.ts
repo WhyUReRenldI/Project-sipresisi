@@ -9,13 +9,11 @@
  */
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createClient } from '@supabase/supabase-js';
-import { loginToAuthEmail } from '../src/lib/loginEmail';
 import { signInStore, verifyEnv } from './verify-login';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-const { url: URL_, key: KEY_, login: LOGIN, password: PASSWORD } = verifyEnv({ writes: true });
+const { url: URL_, key: KEY_ } = verifyEnv({ writes: true });
 const ROLE = process.env.VERIFY_ROLE || '';
 const MARKER = process.env.VERIFY_MARKER || '';
 
@@ -128,13 +126,11 @@ function runChild(role: string, marker: string): Promise<{ code: number; out: st
   });
 }
 
-/** Hapus baris uji (hanya id sintetis ini). Audit log tidak bisa dihapus siapa pun. */
+/** Hapus baris uji (hanya id sintetis ini). Audit log dibiarkan. */
 async function cleanup(marker: string): Promise<void> {
-  const auth = createClient(URL_, KEY_, { auth: { persistSession: false } });
-  const { data } = await auth.auth.signInWithPassword({ email: loginToAuthEmail(LOGIN), password: PASSWORD });
   const headers = {
     apikey: KEY_,
-    Authorization: `Bearer ${data.session?.access_token}`,
+    Authorization: `Bearer ${KEY_}`,
     'Content-Type': 'application/json',
     Prefer: 'return=representation',
   };

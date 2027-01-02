@@ -7,7 +7,7 @@
  * Jalankan:
  *   VITE_SUPABASE_URL=... VITE_SUPABASE_ANON_KEY=... VERIFY_LOGIN=... VERIFY_PASSWORD=... npx tsx scripts/verify-sync.ts   (hanya localhost)
  */
-import { signedInHeaders, signInStore, verifyEnv } from './verify-login';
+import { restHeaders, signInStore, verifyEnv } from './verify-login';
 
 class MemoryStorage {
   private map = new Map<string, string>();
@@ -91,7 +91,7 @@ async function main() {
   const { store } = await import('../src/services/store');
 
   await signInStore(store);
-  headers = await signedInHeaders();
+  headers = await restHeaders();
 
   const health = store.getDatabaseHealth();
   check('Database terbaca', Boolean(health?.reachable), health?.error || '');
@@ -109,7 +109,7 @@ async function main() {
     users.every((u) => !('password' in (u as any)))
   );
   check('Flag auth lama sudah dihapus', storage.getItem('app_data_is_auth_v4') === null);
-  check('Sesi hanya menyimpan identitas', !storage.getItem('app_session_v3')!.includes('password'));
+  check('Sesi hanya menyimpan identitas', !storage.getItem('app_session_v2')!.includes('password'));
   check(
     'Tidak ada data register di localStorage',
     storage.getItem('app_data_records_v3') === null &&

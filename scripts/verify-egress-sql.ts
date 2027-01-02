@@ -7,13 +7,12 @@
  *
  * Jalankan: ROWS=2000 SEED=42 npx tsx scripts/verify-egress-sql.ts
  */
-import { ACTORS, ensureStack, resetDb, seedActors, serviceClient, sql, type Stage } from './auth-test-stack';
+import { ACTORS, ensureStack, resetDb, seedActors, serviceClient, sql } from './local-stack';
 
 const ROWS = Number(process.env.ROWS || 2000);
-const STAGE = (process.env.STAGE || 'prepared') as Stage;
 const stack = await ensureStack();
-await resetDb(STAGE);
-if (STAGE !== 'locked') await seedActors();
+await resetDb();
+seedActors();
 const service = serviceClient();
 process.env.VITE_SUPABASE_URL = stack.url;
 process.env.VITE_SUPABASE_ANON_KEY = stack.anonKey;

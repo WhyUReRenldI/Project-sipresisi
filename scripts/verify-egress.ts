@@ -28,14 +28,6 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     const url = new URL(req.url!, 'http://x');
     const name = url.pathname.split('/').pop()!;
-    if (url.pathname.startsWith('/auth/v1/')) {
-      res.setHeader('content-type', 'application/json');
-      const expires_in = 3600;
-      return res.end(JSON.stringify({
-        access_token: 'e30.e30.e30', refresh_token: 'tiruan', token_type: 'bearer', expires_in,
-        expires_at: Math.floor(Date.now() / 1000) + expires_in, user: { id: 'auth-tiruan' },
-      }));
-    }
     if (req.method === 'HEAD' || (req.method !== 'GET' && !url.pathname.includes('/rpc/'))) {
       log.push(`${req.method} ${name}`);
       res.statusCode = 201;
@@ -50,7 +42,7 @@ const server = createServer((req, res) => {
         ['users', 'registers', 'fields', 'records', 'audit_logs', 'rekap_configs', 'import_batches',
           'dedup_columns', 'auth_rpc', 'records_page_rpc', 'egress_rpc'].map((k) => [k, true])
       );
-    } else if (name === 'app_current_user') out = profile;
+    } else if (name === 'app_login') out = profile;
     else if (name === 'users') out = [profile];
     else if (name === 'registers') out = INITIAL_REGISTERS.map(snake);
     else if (name === 'fields') out = INITIAL_FIELDS.map(snake);

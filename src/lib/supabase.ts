@@ -1,6 +1,5 @@
-import { AuthError, createClient, isAuthRetryableFetchError, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { RecordItem, AuditLog, User, Register, RegisterField, RekapColumnConfig, ImportBatch } from '../types';
-import { loginToAuthEmail } from './loginEmail';
 import { SUPABASE_SQL_SCHEMA as schemaSql, SUPABASE_SQL_SEED as seedSql } from './sqlText';
 
 // ---------------------------------------------------------------------------
@@ -73,9 +72,6 @@ export const saveCustomSupabaseCredentials = (url: string, anonKey: string): voi
   supabaseInstanceKey = '';
 };
 
-/** Tempat supabase-js menyimpan token sesi di localStorage. */
-const AUTH_STORAGE_KEY = 'app_auth_v1';
-
 let supabaseInstance: SupabaseClient | null = null;
 let supabaseInstanceKey = '';
 
@@ -87,12 +83,7 @@ export function getSupabaseClient(): SupabaseClient | null {
   if (!supabaseInstance || supabaseInstanceKey !== identity) {
     try {
       supabaseInstance = createClient(url, key, {
-        auth: {
-          persistSession: true,
-          autoRefreshToken: true,
-          detectSessionInUrl: false,
-          storageKey: AUTH_STORAGE_KEY,
-        },
+        auth: { persistSession: false, autoRefreshToken: false },
       });
       supabaseInstanceKey = identity;
     } catch (e) {
@@ -372,17 +363,35 @@ export interface AuthResult {
   needsMigration?: boolean;
 }
 
-const MAINTENANCE = 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.';
-const NO_CONNECTION = 'Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.';
-const WRONG_LOGIN = 'Username atau password salah.';
+/**
+ * Login diverifikasi di server lewat RPC `app_login` (hash bcrypt di DB).
+ * Klien tidak pernah menerima password maupun hash.
+ */
+export async function loginWithPassword(login: string, password: string): Promise<AuthResult> {
+  const client = getSupabaseClient();
+  if (!client) return { ok: false, error: 'Database Supabase belum terhubung.' };
 
-/** Profil (public.users) milik akun yang sedang masuk; null bila tidak terdaftar. */
-async function fetchOwnProfile(client: SupabaseClient): Promise<{ user: User | null; error: any }> {
-  const { data, error } = await client.rpc('app_current_user');
-  if (error || !data) return { user: null, error };
+  const { data, error } = await client.rpc('app_login', {
+    p_login: login,
+    p_password: password,
+  });
+
+  if (error) {
+    if (isMissingFunctionError(error)) {
+      return {
+        ok: false,
+        needsMigration: true,
+        error: 'Sistem sedang dalam pemeliharaan. Silakan hubungi administrator unit.',
+      };
+    }
+    return { ok: false, error: errorText(error) };
+  }
+
+  if (!data) return { ok: false, error: 'Username atau password salah.' };
+
   const u = data as any;
   return {
-    error: null,
+    ok: true,
     user: {
       id: u.id,
       name: u.name,
@@ -395,82 +404,21 @@ async function fetchOwnProfile(client: SupabaseClient): Promise<{ user: User | n
   };
 }
 
-/** Masuk lewat Supabase Auth. Gagal di langkah mana pun = tidak ada sesi tersisa. */
-export async function signIn(login: string, password: string): Promise<AuthResult> {
+export async function setPasswordInSupabase(
+  userId: string,
+  newPassword: string
+): Promise<boolean> {
   const client = getSupabaseClient();
-  if (!client) return { ok: false, error: 'Database Supabase belum terhubung.' };
-
-  let email: string;
-  try {
-    email = loginToAuthEmail(login);
-  } catch {
-    return { ok: false, error: WRONG_LOGIN };
-  }
-
-  const { error }: { error: AuthError | null } = await client.auth.signInWithPassword({ email, password });
-  if (error) {
-    const { code, status } = error;
-    if (isAuthRetryableFetchError(error)) return { ok: false, error: NO_CONNECTION };
-    if (code === 'invalid_credentials') return { ok: false, error: WRONG_LOGIN };
-    if (status === 429) {
-      return { ok: false, error: 'Terlalu banyak percobaan masuk. Tunggu beberapa menit lalu coba lagi.' };
-    }
-    console.warn('Supabase sign in:', errorText(error));
-    return { ok: false, error: 'Login gagal. Silakan coba lagi atau hubungi administrator unit.' };
-  }
-
-  const profile = await fetchOwnProfile(client);
-  if (profile.user) return { ok: true, user: profile.user };
-  await signOut();
-  if (!profile.error) return { ok: false, error: 'Akun tidak terdaftar. Hubungi administrator.' };
-  if (isMissingFunctionError(profile.error)) return { ok: false, needsMigration: true, error: MAINTENANCE };
-  return { ok: false, error: NO_CONNECTION };
-}
-
-export type RestoreResult = { status: 'ok'; user: User } | { status: 'none' } | { status: 'offline' };
-
-/** Periksa sesi yang tersimpan. 'offline' = belum bisa dipastikan, jangan dibuang. */
-export async function restoreUser(): Promise<RestoreResult> {
-  const client = getSupabaseClient();
-  if (!client) return { status: 'none' };
-  const { data, error } = await client.auth.getSession();
-  if (error && isAuthRetryableFetchError(error)) return { status: 'offline' };
-  if (!data.session) return { status: 'none' };
-  const profile = await fetchOwnProfile(client);
-  if (profile.user) return { status: 'ok', user: profile.user };
-  // PGRST30x = token ditolak database; selain itu dianggap gangguan sementara.
-  if (profile.error && !/^PGRST30/.test(String(profile.error.code))) return { status: 'offline' };
-  return { status: 'none' };
-}
-
-/** Akhiri sesi di browser ini saja; perangkat lain tidak terpengaruh. */
-export async function signOut(): Promise<void> {
-  const client = getSupabaseClient();
-  if (!client) return;
-  const { error } = await client.auth.signOut({ scope: 'local' });
-  // Tanpa jaringan supabase-js bisa menyisakan token; jangan ditinggal di
-  // komputer yang dipakai bersama.
-  if (error && typeof localStorage !== 'undefined') localStorage.removeItem(AUTH_STORAGE_KEY);
-}
-
-/**
- * Panggil `callback` saat sesi dicabut (password direset, akun dihapus).
- * Ditunda karena memanggil Supabase di dalam onAuthStateChange bisa deadlock.
- */
-export function onSignedOut(callback: () => void): void {
-  getSupabaseClient()?.auth.onAuthStateChange((event) => {
-    if (event === 'SIGNED_OUT') setTimeout(callback, 0);
+  if (!client) return false;
+  const { data, error } = await client.rpc('app_set_password', {
+    p_user_id: userId,
+    p_new_password: newPassword,
   });
-}
-
-/** Apakah layanan login bisa dihubungi (untuk status di layar login). */
-export async function isLoginServiceReachable(): Promise<boolean> {
-  try {
-    const res = await fetch(`${getSupabaseUrl()}/auth/v1/health`, { headers: { apikey: getSupabaseAnonKey() } });
-    return res.ok;
-  } catch {
+  if (error) {
+    console.warn('Supabase set password:', errorText(error));
     return false;
   }
+  return data === true;
 }
 
 // ---------------------------------------------------------------------------
@@ -508,37 +456,42 @@ export async function fetchUsersFromSupabase(): Promise<User[] | null> {
   }));
 }
 
-export interface UserResult {
-  ok: boolean;
-  user?: User;
-  error?: string;
-}
+const userColumns = (user: User) => ({
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  nrp: user.nrp ?? null,
+  department: user.department ?? null,
+});
 
-/** Perubahan akun hanya lewat server; browser tidak punya izin menulis users. */
-async function callUserApi(method: string, path: string, body?: unknown): Promise<UserResult> {
+export async function insertUserToSupabase(user: User): Promise<boolean> {
   const client = getSupabaseClient();
-  const session = (await client?.auth.getSession())?.data.session;
-  if (!session) return { ok: false, error: 'Silakan masuk kembali.' };
-  try {
-    const origin = typeof location === 'undefined' ? '' : location.origin;
-    const res = await fetch(`${origin}/api/admin/users${path}`, {
-      method,
-      headers: { authorization: `Bearer ${session.access_token}`, 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => null);
-    if (!res.ok || !data) return { ok: false, error: data?.error || 'Server gagal memproses permintaan.' };
-    return { ok: true, user: data.user };
-  } catch {
-    return { ok: false, error: NO_CONNECTION };
-  }
+  if (!client) return false;
+  const { error } = await client.from('users').insert({ id: user.id, ...userColumns(user) });
+  if (error) console.warn('Supabase insert user:', errorText(error));
+  return !error;
 }
 
-export const createUser = (user: Partial<User>): Promise<UserResult> => callUserApi('POST', '', user);
-export const updateUser = (id: string, changes: Partial<User>): Promise<UserResult> =>
-  callUserApi('PATCH', `/${encodeURIComponent(id)}`, changes);
-export const deleteUser = (id: string): Promise<UserResult> =>
-  callUserApi('DELETE', `/${encodeURIComponent(id)}`);
+export async function updateUserInSupabase(user: User): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { data, error } = await client.from('users').update(userColumns(user)).eq('id', user.id).select('id');
+  if (error) console.warn('Supabase update user:', errorText(error));
+  return !error && data.length === 1;
+}
+
+/** Bukan upsert: database tidak memberi izin mengubah kolom id. */
+export async function upsertUserToSupabase(user: User): Promise<boolean> {
+  return (await updateUserInSupabase(user)) || insertUserToSupabase(user);
+}
+
+export async function deleteUserFromSupabase(userId: string): Promise<boolean> {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { error } = await client.from('users').delete().eq('id', userId);
+  if (error) console.warn('Supabase delete user:', errorText(error));
+  return !error;
+}
 
 // ---------------------------------------------------------------------------
 // Registers
@@ -837,20 +790,23 @@ export async function insertImportBatchToSupabase(batch: ImportBatch): Promise<b
   if (!importBatchesSupported) return false;
   const client = getSupabaseClient();
   if (!client) return false;
-  const { error } = await client.from('import_batches').insert({
-    id: batch.id,
-    register_id: batch.registerId,
-    register_code: batch.registerCode ?? null,
-    file_name: batch.fileName ?? null,
-    row_count: batch.rowCount,
-    skipped_count: batch.skippedCount,
-    imported_by: batch.importedBy ?? null,
-    imported_by_id: batch.importedById ?? null,
-    created_at: batch.createdAt,
-    status: batch.status || 'ACTIVE',
-    undone_by: batch.undoneBy ?? null,
-    undone_at: batch.undoneAt ?? null,
-  });
+  const { error } = await client.from('import_batches').upsert(
+    {
+      id: batch.id,
+      register_id: batch.registerId,
+      register_code: batch.registerCode ?? null,
+      file_name: batch.fileName ?? null,
+      row_count: batch.rowCount,
+      skipped_count: batch.skippedCount,
+      imported_by: batch.importedBy ?? null,
+      imported_by_id: batch.importedById ?? null,
+      created_at: batch.createdAt,
+      status: batch.status || 'ACTIVE',
+      undone_by: batch.undoneBy ?? null,
+      undone_at: batch.undoneAt ?? null,
+    },
+    { onConflict: 'id' }
+  );
   if (error) console.warn('Supabase insert import_batch:', errorText(error));
   return !error;
 }
@@ -1215,30 +1171,30 @@ export async function fetchAuditLogsFromSupabase(limit = 500): Promise<AuditLog[
   return data.map(mapAuditLog);
 }
 
-/** Hanya menambah: audit log tidak pernah diubah. Identitas diisi ulang oleh database. */
-export async function insertAuditLogToSupabase(log: AuditLog): Promise<boolean> {
+export async function upsertAuditLogToSupabase(log: AuditLog): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;
-  const { error } = await client.from('audit_logs').insert({
-    id: log.id,
-    user_id: log.userId,
-    user_name: log.userName,
-    user_role: log.userRole,
-    action: log.action,
-    register_code: log.registerCode,
-    record_id: log.recordId ?? null,
-    details: log.details,
-    timestamp: log.timestamp,
-  });
-  if (error) console.warn('Supabase insert audit log:', errorText(error));
+  const { error } = await client.from('audit_logs').upsert(
+    {
+      id: log.id,
+      user_id: log.userId,
+      user_name: log.userName,
+      user_role: log.userRole,
+      action: log.action,
+      register_code: log.registerCode,
+      record_id: log.recordId ?? null,
+      details: log.details,
+      timestamp: log.timestamp,
+    },
+    { onConflict: 'id' }
+  );
+  if (error) console.warn('Supabase upsert audit log:', errorText(error));
   return !error;
 }
 
 // ---------------------------------------------------------------------------
 // Realtime
 // ---------------------------------------------------------------------------
-let channelCount = 0;
-
 /**
  * Satu channel untuk semua tabel. Payload perubahan ikut diteruskan agar store
  * bisa menerapkan delta langsung tanpa menarik ulang seluruh tabel (hemat egress).
@@ -1249,8 +1205,7 @@ export function subscribeSupabaseRealtime(
   const client = getSupabaseClient();
   if (!client) return () => {};
 
-  // Nama baru per sesi: channel sesi sebelumnya ditutup di latar belakang.
-  let channel = client.channel(`sipresisi-db-changes-${++channelCount}`);
+  let channel = client.channel('sipresisi-db-changes');
   SUPABASE_TABLES.filter((table) => table !== 'import_batches' || importBatchesSupported).forEach((table) => {
     channel = channel.on(
       'postgres_changes',
@@ -1261,6 +1216,6 @@ export function subscribeSupabaseRealtime(
 
   channel.subscribe();
   return () => {
-    void client.removeChannel(channel);
+    client.removeChannel(channel);
   };
 }
